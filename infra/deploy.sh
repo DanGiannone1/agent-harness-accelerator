@@ -1,650 +1,393 @@
 #!/usr/bin/env bash
-#
-# Deploy the RFP Agent to Azure Container Apps with Dynamic Sessions.
-#
-# Prerequisites:
-#   - Azure CLI (az) installed and logged in
-#   - Docker (for building images)
-#
-# Usage:
-#   ./infra/deploy.sh                          # uses defaults
-#   LOCATION=westus2 ./infra/deploy.sh         # override location
-#
-# App-level Entra auth is wired through env vars. Create the app registrations
-# manually, then pass the values below when deploying:
-#
-#   ENTRA_TENANT_ID=<tenant>
-#   ENTRA_API_CLIENT_ID=<api-app-id>
-#   ENTRA_FRONTEND_CLIENT_ID=<spa-app-id>
-#   ENTRA_REDIRECT_URI=https://<frontend-url>   # auto-derived if omitted
-#
+# Guarded clean-break deployment for an isolated CSA Workbench MVP instance.
 set -euo pipefail
 
-# Unique tag for this deploy — ACA only creates a new revision when the image
-# string changes. Using :latest is unreliable because ACA caches the resolved
-# digest; a SHA-based tag guarantees a new revision on every deploy.
-SHA=$(git rev-parse --short HEAD)
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
 
-# ── Configuration ─────────────────────────────────────────────────────────
-PREFIX="${PREFIX:-taxagent}"
-LOCATION="${LOCATION:-eastus}"
-RG="${PREFIX}-rg"
-IDENTITY_NAME="${PREFIX}-identity"
-ACR_NAME="${PREFIX}acr"
-ENV_NAME="${PREFIX}-env"
-SESSION_POOL_NAME="${PREFIX}-sessions"
-APP_NAME="${PREFIX}-app"
-FRONTEND_NAME="${PREFIX}-frontend"
-
-AZURE_DEPLOYMENT="${AZURE_DEPLOYMENT:-gpt-4.1}"
-COSMOS_ENDPOINT="${COSMOS_ENDPOINT:-}"
-ADLS_ACCOUNT_NAME="${ADLS_ACCOUNT_NAME:-${PREFIX}adls}"
-ADLS_FILESYSTEM="${ADLS_FILESYSTEM:-documents}"
-AZURE_SEARCH_KB_NAME="${AZURE_SEARCH_KB_NAME:-tax-knowledge}"
-LOG_ANALYTICS_WORKSPACE_NAME="${LOG_ANALYTICS_WORKSPACE_NAME:-${PREFIX}-logs}"
-APPINSIGHTS_NAME="${APPINSIGHTS_NAME:-${PREFIX}-insights}"
-APPLICATIONINSIGHTS_CONNECTION_STRING="${APPLICATIONINSIGHTS_CONNECTION_STRING:-}"
-OTEL_SERVICE_NAME="${OTEL_SERVICE_NAME:-flow-session}"
-OTEL_SERVICE_NAMESPACE="${OTEL_SERVICE_NAMESPACE:-flow}"
-OTEL_SERVICE_VERSION="${OTEL_SERVICE_VERSION:-$SHA}"
-OTEL_DEPLOYMENT_ENVIRONMENT="${OTEL_DEPLOYMENT_ENVIRONMENT:-azure}"
-SESSION_READY_SESSIONS="${SESSION_READY_SESSIONS:-0}"
-ORCHESTRATOR_MIN_REPLICAS="${ORCHESTRATOR_MIN_REPLICAS:-0}"
-FRONTEND_MIN_REPLICAS="${FRONTEND_MIN_REPLICAS:-0}"
-SESSION_POOL_API_VERSION="${SESSION_POOL_API_VERSION:-2024-10-02-preview}"
-
-# Optional: restrict ingress to a specific IP (e.g. your office/home IP).
-# Leave blank to allow all traffic.
-ALLOWED_IP="${ALLOWED_IP:-}"
-ALLOW_PUBLIC_UNAUTHENTICATED="${ALLOW_PUBLIC_UNAUTHENTICATED:-false}"
-
-# Optional: App-level auth and ACA Easy Auth.
-# ENTRA_CLIENT_SECRET comes from the backend app registration's client credentials
-# and is only required for the ACA Easy Auth step below.
-API_AUTH_REQUIRED="${API_AUTH_REQUIRED:-false}"
-API_KEY="${API_KEY:-${LOCAL_API_KEY:-}}"
-ENTRA_TENANT_ID="${ENTRA_TENANT_ID:-}"
-ENTRA_API_CLIENT_ID="${ENTRA_API_CLIENT_ID:-${ENTRA_CLIENT_ID:-}}"
-ENTRA_FRONTEND_CLIENT_ID="${ENTRA_FRONTEND_CLIENT_ID:-}"
-ENTRA_API_SCOPES="${ENTRA_API_SCOPES:-}"
-ENTRA_ALLOWED_AUDIENCES="${ENTRA_ALLOWED_AUDIENCES:-${ENTRA_API_AUDIENCES:-}}"
-ENTRA_CLIENT_ID="${ENTRA_CLIENT_ID:-$ENTRA_API_CLIENT_ID}"
-ENTRA_CLIENT_SECRET="${ENTRA_CLIENT_SECRET:-}"
-ENTRA_REDIRECT_URI="${ENTRA_REDIRECT_URI:-}"  # auto-derived from frontend URL if blank
-
-is_truthy() {
-    case "${1,,}" in
-        1|true|yes|on) return 0 ;;
-        *) return 1 ;;
-    esac
+fail() { echo "ERROR: $*" >&2; exit 1; }
+require() { command -v "$1" >/dev/null 2>&1 || fail "required command not found: $1"; }
+required_input() { [[ -n "${!1:-}" ]] || fail "$1 is required"; }
+validate_model_input() {
+  local variable="$1" value="${!1}" maximum="$2"
+  [[ "$value" =~ ^[^[:space:][:cntrl:]]+$ ]] || fail "$variable must not contain whitespace or control characters"
+  ((${#value} <= maximum)) || fail "$variable exceeds maximum length $maximum"
 }
 
-if ! is_truthy "$API_AUTH_REQUIRED" && [ -z "$ALLOWED_IP" ] && ! is_truthy "$ALLOW_PUBLIC_UNAUTHENTICATED"; then
-    echo "ERROR: Refusing to deploy public unauthenticated ingress."
-    echo "Set API_AUTH_REQUIRED=true, set ALLOWED_IP, or explicitly set ALLOW_PUBLIC_UNAUTHENTICATED=true."
-    exit 1
+ACTION="${1:-plan}"
+CONFIRMATION=''
+case "$ACTION" in
+  plan) [[ $# -eq 0 || $# -eq 1 ]] || fail 'usage: ./infra/deploy.sh [plan] | ./infra/deploy.sh apply --confirm apply:<PLAN_ID>:<RESOURCE_GROUP>' ;;
+  apply)
+    [[ $# -eq 3 && "$2" == '--confirm' ]] || fail 'usage: ./infra/deploy.sh apply --confirm apply:<PLAN_ID>:<RESOURCE_GROUP>'
+    CONFIRMATION="$3"
+    ;;
+  *) fail 'action must be plan or apply' ;;
+esac
+
+required_input INSTANCE_SLUG
+required_input MODEL_DEPLOYMENT_NAME
+required_input MODEL_NAME
+required_input MODEL_VERSION
+required_input MODEL_SKU_NAME
+required_input MODEL_CAPACITY
+
+INSTANCE_SLUG="$INSTANCE_SLUG"
+MODEL_DEPLOYMENT_NAME="$MODEL_DEPLOYMENT_NAME"
+MODEL_NAME="$MODEL_NAME"
+MODEL_VERSION="$MODEL_VERSION"
+MODEL_SKU_NAME="$MODEL_SKU_NAME"
+MODEL_CAPACITY="$MODEL_CAPACITY"
+LOCATION="${LOCATION:-eastus2}"
+ACR_LOCATION="${ACR_LOCATION:-$LOCATION}"
+IDENTITY_MODE="${IDENTITY_MODE:-entra}"
+DEMO_PASSWORD="${DEMO_PASSWORD:-}"
+
+[[ "$INSTANCE_SLUG" =~ ^[a-z][a-z0-9]{2,9}$ ]] || fail 'INSTANCE_SLUG must match ^[a-z][a-z0-9]{2,9}$'
+validate_model_input MODEL_DEPLOYMENT_NAME 64
+validate_model_input MODEL_NAME 128
+validate_model_input MODEL_VERSION 128
+validate_model_input MODEL_SKU_NAME 64
+[[ "$MODEL_CAPACITY" =~ ^[1-9][0-9]*$ ]] || fail 'MODEL_CAPACITY must be a positive integer'
+(( MODEL_CAPACITY <= 1000000 )) || fail 'MODEL_CAPACITY exceeds maximum 1000000'
+[[ "$IDENTITY_MODE" == 'entra' || "$IDENTITY_MODE" == 'demo' ]] || fail "IDENTITY_MODE must be 'entra' or 'demo'"
+[[ "$IDENTITY_MODE" != 'demo' || -n "$DEMO_PASSWORD" ]] || fail 'DEMO_PASSWORD is required when IDENTITY_MODE=demo'
+
+BASE_NAME="csa-wb-${INSTANCE_SLUG}"
+RESOURCE_GROUP="${BASE_NAME}-rg"
+ENVIRONMENT_NAME="${BASE_NAME}-env"
+FRONTEND_APP_NAME="${BASE_NAME}-frontend"
+API_APP_NAME="${BASE_NAME}-api"
+RUNTIME_APP_NAME="${BASE_NAME}-runtime"
+FRONTEND_IDENTITY_NAME="${BASE_NAME}-frontend-identity"
+API_IDENTITY_NAME="${BASE_NAME}-api-identity"
+RUNTIME_IDENTITY_NAME="${BASE_NAME}-runtime-identity"
+VNET_NAME="${BASE_NAME}-vnet"
+COSMOS_PRIVATE_ENDPOINT_NAME="${BASE_NAME}-cosmos-pe"
+STORAGE_PRIVATE_ENDPOINT_NAME="${BASE_NAME}-storage-pe"
+PRIVATE_DNS_VNET_LINK_NAME="${BASE_NAME}-vnet-link"
+DATABASE_NAME="${BASE_NAME}-entra"
+ACA_INFRASTRUCTURE_SUBNET_NAME='aca-infrastructure'
+PRIVATE_ENDPOINT_SUBNET_NAME='private-endpoints'
+COSMOS_PRIVATE_DNS_ZONE='privatelink.documents.azure.com'
+STORAGE_PRIVATE_DNS_ZONE='privatelink.blob.core.windows.net'
+
+require az
+require git
+require python3
+
+TENANT_ID=''
+SUBSCRIPTION_ID=''
+SHA=''
+RECOVERY_STATE=''
+RECOVERY_ENVIRONMENT_ID=''
+RECOVERY_DELETION_TARGETS='[]'
+ACA_INFRASTRUCTURE_NSG_ID=''
+PRIVATE_ENDPOINT_NSG_ID=''
+PLAN_PAYLOAD=''
+PLAN_ID=''
+
+validate_account_and_revision() {
+  az account show --only-show-errors >/dev/null || fail 'sign in with az login before continuing'
+  TENANT_ID="$(az account show --query tenantId -o tsv)"
+  SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+  [[ -n "$TENANT_ID" && -n "$SUBSCRIPTION_ID" ]] || fail 'current Azure account must provide tenant and subscription IDs'
+  SHA="$(git rev-parse HEAD)"
+  [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || fail 'deployment requires a full 40-character Git SHA'
+  [[ -z "$(git status --porcelain)" ]] || fail 'deployment requires a clean worktree so images and SHA agree'
+  az bicep version >/dev/null || fail 'Azure CLI Bicep support is required'
+}
+
+governance_preflight() {
+  local group_exists inventory selected
+  group_exists="$(az group exists -n "$RESOURCE_GROUP" -o tsv)" || fail "cannot determine whether resource group $RESOURCE_GROUP exists"
+  case "$group_exists" in
+    true) inventory="$(az network nsg list -g "$RESOURCE_GROUP" -o json)" || fail 'cannot list tenant-governance NSGs' ;;
+    false) inventory='[]' ;;
+    *) fail 'resource group existence check returned an invalid value' ;;
+  esac
+  selected="$(python3 infra/governance_nsg.py --subscription-id "$SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP" --location "$LOCATION" --instance-slug "$INSTANCE_SLUG" <<<"$inventory")" || fail 'tenant-governance NSG preflight failed'
+  ACA_INFRASTRUCTURE_NSG_ID="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["aca_nsg_id"])' <<<"$selected")"
+  PRIVATE_ENDPOINT_NSG_ID="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["private_endpoint_nsg_id"])' <<<"$selected")"
+}
+
+recovery_preflight() {
+  local group_exists environments environment_json apps_json expected_subnet_id result
+  group_exists="$(az group exists -n "$RESOURCE_GROUP" -o tsv)" || fail "cannot determine whether resource group $RESOURCE_GROUP exists"
+  case "$group_exists" in
+    false) RECOVERY_STATE='absent'; RECOVERY_DELETION_TARGETS='[]'; return ;;
+    true) ;;
+    *) fail 'resource group existence check returned an invalid value' ;;
+  esac
+  environments="$(az containerapp env list -g "$RESOURCE_GROUP" -o json)" || fail 'cannot list Container Apps environments'
+  environment_json="$(ENVIRONMENT_NAME="$ENVIRONMENT_NAME" python3 -c 'import json,os,sys; values=json.load(sys.stdin); isinstance(values,list) or sys.exit("environment inventory drifted"); matches=[v for v in values if isinstance(v,dict) and v.get("name")==os.environ["ENVIRONMENT_NAME"]]; len(matches)<=1 or sys.exit("environment inventory drifted"); (not matches or isinstance(matches[0].get("id"),str) and matches[0]["id"]) or sys.exit("environment id is missing"); print("" if not matches else matches[0]["id"])' <<<"$environments")" || fail 'Container Apps environment inventory validation failed'
+  if [[ -z "$environment_json" ]]; then RECOVERY_STATE='absent'; RECOVERY_DELETION_TARGETS='[]'; return; fi
+  RECOVERY_ENVIRONMENT_ID="$environment_json"
+  environment_json="$(az containerapp env show -g "$RESOURCE_GROUP" -n "$ENVIRONMENT_NAME" -o json)" || fail 'cannot fetch existing Container Apps environment'
+  apps_json="$(az containerapp list -g "$RESOURCE_GROUP" -o json)" || fail 'cannot list Container Apps'
+  expected_subnet_id="/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${RESOURCE_GROUP}/providers/Microsoft.Network/virtualNetworks/${VNET_NAME}/subnets/${ACA_INFRASTRUCTURE_SUBNET_NAME}"
+  result="$(ENVIRONMENT_NAME="$ENVIRONMENT_NAME" ENVIRONMENT_ID="$RECOVERY_ENVIRONMENT_ID" EXPECTED_SUBNET_ID="$expected_subnet_id" FRONTEND_APP_NAME="$FRONTEND_APP_NAME" API_APP_NAME="$API_APP_NAME" RUNTIME_APP_NAME="$RUNTIME_APP_NAME" ENVIRONMENT_JSON="$environment_json" APPS_JSON="$apps_json" python3 - <<'PY'
+import json, os, sys
+environment = json.loads(os.environ['ENVIRONMENT_JSON'])
+apps = json.loads(os.environ['APPS_JSON'])
+expected = [os.environ['FRONTEND_APP_NAME'], os.environ['API_APP_NAME'], os.environ['RUNTIME_APP_NAME']]
+if not isinstance(environment, dict) or environment.get('name') != os.environ['ENVIRONMENT_NAME'] or not isinstance(apps, list):
+    raise SystemExit('recovery inventory is malformed')
+if any(not isinstance(app, dict) or not isinstance(app.get('name'), str) or not isinstance(app.get('properties', {}).get('managedEnvironmentId'), str) for app in apps):
+    raise SystemExit('recovery app inventory is malformed')
+attached = [app['name'] for app in apps if app['properties']['managedEnvironmentId'].rstrip('/').lower() == os.environ['ENVIRONMENT_ID'].rstrip('/').lower()]
+if len(attached) != len(set(attached)):
+    raise SystemExit('recovery app inventory has duplicate names')
+properties = environment.get('properties', {})
+profiles = properties.get('workloadProfiles') if isinstance(properties, dict) else None
+subnet = properties.get('vnetConfiguration', {}).get('infrastructureSubnetId') if isinstance(properties.get('vnetConfiguration', {}), dict) else None
+compatible = (isinstance(subnet, str) and subnet.lower() == os.environ['EXPECTED_SUBNET_ID'].lower() and profiles == [{'name': 'Consumption', 'workloadProfileType': 'Consumption'}])
+if compatible:
+    print('compatible|[]')
+elif set(attached) == set(expected):
+    print('incompatible|' + json.dumps(['containerapp/' + name for name in expected] + ['managedEnvironment/' + os.environ['ENVIRONMENT_NAME']], separators=(',', ':')))
+else:
+    raise SystemExit('incompatible environment app inventory is unsafe')
+PY
+)" || fail 'recovery preflight validation failed'
+  IFS='|' read -r RECOVERY_STATE RECOVERY_DELETION_TARGETS <<<"$result"
+  [[ "$RECOVERY_STATE" == 'compatible' || "$RECOVERY_STATE" == 'incompatible' ]] || fail 'invalid recovery state'
+}
+
+make_plan() {
+  validate_account_and_revision
+  governance_preflight
+  recovery_preflight
+  PLAN_PAYLOAD="$(SCHEMA='csa-workbench-portable-plan-v1' TENANT_ID="$TENANT_ID" SUBSCRIPTION_ID="$SUBSCRIPTION_ID" INSTANCE_SLUG="$INSTANCE_SLUG" RESOURCE_GROUP="$RESOURCE_GROUP" LOCATION="$LOCATION" ACR_LOCATION="$ACR_LOCATION" IDENTITY_MODE="$IDENTITY_MODE" DEMO_PASSWORD_SHA256="$(printf %s "$DEMO_PASSWORD" | sha256sum | awk '{print $1}')" SHA="$SHA" MODEL_DEPLOYMENT_NAME="$MODEL_DEPLOYMENT_NAME" MODEL_NAME="$MODEL_NAME" MODEL_VERSION="$MODEL_VERSION" MODEL_SKU_NAME="$MODEL_SKU_NAME" MODEL_CAPACITY="$MODEL_CAPACITY" RECOVERY_STATE="$RECOVERY_STATE" RECOVERY_DELETION_TARGETS="$RECOVERY_DELETION_TARGETS" python3 - <<'PY'
+import json, os
+slug = os.environ['INSTANCE_SLUG']
+payload = {
+  'schema': os.environ['SCHEMA'], 'tenant_id': os.environ['TENANT_ID'], 'subscription_id': os.environ['SUBSCRIPTION_ID'],
+  'instance_slug': slug, 'resource_group': os.environ['RESOURCE_GROUP'], 'location': os.environ['LOCATION'], 'git_sha': os.environ['SHA'],
+  'acr_location': os.environ['ACR_LOCATION'], 'identity_mode': os.environ['IDENTITY_MODE'], 'demo_password_sha256': os.environ['DEMO_PASSWORD_SHA256'],
+  'model_deployment_name': os.environ['MODEL_DEPLOYMENT_NAME'], 'model_name': os.environ['MODEL_NAME'], 'model_version': os.environ['MODEL_VERSION'],
+  'model_sku_name': os.environ['MODEL_SKU_NAME'], 'model_capacity': int(os.environ['MODEL_CAPACITY']),
+  'entra_display_names': [f'CSA Workbench [{slug}] Web', f'CSA Workbench [{slug}] API', f'CSA Workbench [{slug}] Runtime'],
+  'recovery_state': os.environ['RECOVERY_STATE'], 'recovery_deletion_targets': json.loads(os.environ['RECOVERY_DELETION_TARGETS']),
+}
+print(json.dumps(payload, sort_keys=True, separators=(',', ':')))
+PY
+)"
+  PLAN_ID="$(PLAN_PAYLOAD="$PLAN_PAYLOAD" python3 - <<'PY'
+import hashlib, os
+print(hashlib.sha256(os.environ['PLAN_PAYLOAD'].encode()).hexdigest())
+PY
+)"
+}
+
+foundation_command() {
+  FOUNDATION_DEPLOYMENT_NAME="${BASE_NAME}-foundation-${SHA:0:12}"
+  FOUNDATION=(az deployment sub create --name "$FOUNDATION_DEPLOYMENT_NAME" --location "$LOCATION" --template-file infra/foundation.bicep
+    --parameters instanceSlug="$INSTANCE_SLUG" location="$LOCATION" acrLocation="$ACR_LOCATION"
+    azureOpenAiDeploymentName="$MODEL_DEPLOYMENT_NAME" azureOpenAiModelName="$MODEL_NAME" azureOpenAiModelVersion="$MODEL_VERSION"
+    azureOpenAiModelSkuName="$MODEL_SKU_NAME" azureOpenAiModelCapacity="$MODEL_CAPACITY"
+    acaInfrastructureNsgId="$ACA_INFRASTRUCTURE_NSG_ID" privateEndpointNsgId="$PRIVATE_ENDPOINT_NSG_ID")
+}
+
+deployment_what_if() {
+  local -a command=("$@")
+  [[ ${#command[@]} -ge 4 && "${command[0]}" == 'az' && "${command[1]}" == 'deployment' ]] || fail 'invalid Azure deployment command for what-if'
+  case "${command[2]}" in
+    sub|group) ;;
+    *) fail 'invalid Azure deployment scope for what-if' ;;
+  esac
+  [[ "${command[3]}" == 'create' ]] || fail 'Azure deployment what-if requires a create command'
+  command[3]='what-if'
+  "${command[@]}" --result-format FullResourcePayloads --only-show-errors
+}
+
+delete_approved_recovery_targets() {
+  [[ "$RECOVERY_STATE" == 'incompatible' ]] || return
+  for app_name in "$FRONTEND_APP_NAME" "$API_APP_NAME" "$RUNTIME_APP_NAME"; do
+    az containerapp delete -g "$RESOURCE_GROUP" -n "$app_name" --yes --only-show-errors
+  done
+  az containerapp env delete -g "$RESOURCE_GROUP" -n "$ENVIRONMENT_NAME" --yes --only-show-errors
+}
+
+foundation_output() {
+  az deployment sub show --name "$FOUNDATION_DEPLOYMENT_NAME" --query "properties.outputs.$1.value" -o tsv
+}
+
+verify_inventory() {
+  local apps deployments identities resources acr azure_open_ai cosmos storage vnet private_endpoints private_dns_zones managed_environment network_security_groups cosmos_dns_links storage_dns_links cosmos_dns_groups storage_dns_groups cosmos_dns_records storage_dns_records frontend_principal api_principal runtime_principal assignments cosmos_sql_assignments
+  apps="$(az containerapp list -g "$RESOURCE_GROUP" -o json)"
+  deployments="$(az cognitiveservices account deployment list -g "$RESOURCE_GROUP" -n "$AOAI_NAME" -o json)"
+  identities="$(az identity list -g "$RESOURCE_GROUP" -o json)"
+  resources="$(az resource list -g "$RESOURCE_GROUP" -o json)"
+  acr="$(az acr show -g "$RESOURCE_GROUP" -n "$ACR_NAME" -o json)"
+  azure_open_ai="$(az cognitiveservices account show -g "$RESOURCE_GROUP" -n "$AOAI_NAME" -o json)"
+  cosmos="$(az cosmosdb show -g "$RESOURCE_GROUP" -n "$COSMOS_ACCOUNT_NAME" -o json)"
+  storage="$(az storage account show -g "$RESOURCE_GROUP" -n "$STORAGE_ACCOUNT_NAME" -o json)"
+  vnet="$(az network vnet show -g "$RESOURCE_GROUP" -n "$VNET_NAME" -o json)"
+  private_endpoints="$(az network private-endpoint list -g "$RESOURCE_GROUP" -o json)"
+  private_dns_zones="$(az network private-dns zone list -g "$RESOURCE_GROUP" -o json)"
+  managed_environment="$(az containerapp env show -g "$RESOURCE_GROUP" -n "$ENVIRONMENT_NAME" -o json)"
+  network_security_groups="$(az network nsg list -g "$RESOURCE_GROUP" -o json)"
+  cosmos_dns_links="$(az network private-dns link vnet list -g "$RESOURCE_GROUP" --zone-name "$COSMOS_PRIVATE_DNS_ZONE" -o json)"
+  storage_dns_links="$(az network private-dns link vnet list -g "$RESOURCE_GROUP" --zone-name "$STORAGE_PRIVATE_DNS_ZONE" -o json)"
+  cosmos_dns_groups="$(az network private-endpoint dns-zone-group list -g "$RESOURCE_GROUP" --endpoint-name "$COSMOS_PRIVATE_ENDPOINT_NAME" -o json)"
+  storage_dns_groups="$(az network private-endpoint dns-zone-group list -g "$RESOURCE_GROUP" --endpoint-name "$STORAGE_PRIVATE_ENDPOINT_NAME" -o json)"
+  cosmos_dns_records="$(az network private-dns record-set a list -g "$RESOURCE_GROUP" -z "$COSMOS_PRIVATE_DNS_ZONE" -o json)"
+  storage_dns_records="$(az network private-dns record-set a list -g "$RESOURCE_GROUP" -z "$STORAGE_PRIVATE_DNS_ZONE" -o json)"
+  frontend_principal="$(az identity show -g "$RESOURCE_GROUP" -n "$FRONTEND_IDENTITY_NAME" --query principalId -o tsv)"
+  api_principal="$(az identity show -g "$RESOURCE_GROUP" -n "$API_IDENTITY_NAME" --query principalId -o tsv)"
+  runtime_principal="$(az identity show -g "$RESOURCE_GROUP" -n "$RUNTIME_IDENTITY_NAME" --query principalId -o tsv)"
+  assignments="[$(az role assignment list --assignee "$frontend_principal" --all -o json),$(az role assignment list --assignee "$api_principal" --all -o json),$(az role assignment list --assignee "$runtime_principal" --all -o json)]"
+  cosmos_sql_assignments="$(az cosmosdb sql role assignment list -g "$RESOURCE_GROUP" -a "$COSMOS_ACCOUNT_NAME" -o json)"
+  APPS="$apps" DEPLOYMENTS="$deployments" IDENTITIES="$identities" RESOURCES="$resources" ACR="$acr" AZURE_OPEN_AI="$azure_open_ai" COSMOS="$cosmos" STORAGE="$storage" VNET="$vnet" PRIVATE_ENDPOINTS="$private_endpoints" PRIVATE_DNS_ZONES="$private_dns_zones" MANAGED_ENVIRONMENT="$managed_environment" NETWORK_SECURITY_GROUPS="$network_security_groups" COSMOS_DNS_LINKS="$cosmos_dns_links" STORAGE_DNS_LINKS="$storage_dns_links" COSMOS_DNS_GROUPS="$cosmos_dns_groups" STORAGE_DNS_GROUPS="$storage_dns_groups" COSMOS_DNS_RECORDS="$cosmos_dns_records" STORAGE_DNS_RECORDS="$storage_dns_records" ASSIGNMENTS="$assignments" COSMOS_SQL_ASSIGNMENTS="$cosmos_sql_assignments" FRONTEND_APP_NAME="$FRONTEND_APP_NAME" API_APP_NAME="$API_APP_NAME" RUNTIME_APP_NAME="$RUNTIME_APP_NAME" FRONTEND_IDENTITY_NAME="$FRONTEND_IDENTITY_NAME" API_IDENTITY_NAME="$API_IDENTITY_NAME" RUNTIME_IDENTITY_NAME="$RUNTIME_IDENTITY_NAME" MODEL_DEPLOYMENT_NAME="$MODEL_DEPLOYMENT_NAME" MODEL_NAME="$MODEL_NAME" MODEL_VERSION="$MODEL_VERSION" MODEL_SKU_NAME="$MODEL_SKU_NAME" MODEL_CAPACITY="$MODEL_CAPACITY" SHA="$SHA" RESOURCE_GROUP="$RESOURCE_GROUP" SUBSCRIPTION_ID="$SUBSCRIPTION_ID" ENVIRONMENT_NAME="$ENVIRONMENT_NAME" DATABASE_NAME="$DATABASE_NAME" VNET_NAME="$VNET_NAME" COSMOS_ACCOUNT_NAME="$COSMOS_ACCOUNT_NAME" STORAGE_ACCOUNT_NAME="$STORAGE_ACCOUNT_NAME" ACR_NAME="$ACR_NAME" AOAI_NAME="$AOAI_NAME" COSMOS_PRIVATE_ENDPOINT_NAME="$COSMOS_PRIVATE_ENDPOINT_NAME" STORAGE_PRIVATE_ENDPOINT_NAME="$STORAGE_PRIVATE_ENDPOINT_NAME" COSMOS_PRIVATE_DNS_ZONE="$COSMOS_PRIVATE_DNS_ZONE" STORAGE_PRIVATE_DNS_ZONE="$STORAGE_PRIVATE_DNS_ZONE" PRIVATE_DNS_VNET_LINK_NAME="$PRIVATE_DNS_VNET_LINK_NAME" FRONTEND_PRINCIPAL="$frontend_principal" API_PRINCIPAL="$api_principal" RUNTIME_PRINCIPAL="$runtime_principal" LOCATION="$LOCATION" python3 - <<'PY'
+import json, os
+apps = json.loads(os.environ['APPS']); deployments = json.loads(os.environ['DEPLOYMENTS']); identities = json.loads(os.environ['IDENTITIES'])
+resources = json.loads(os.environ['RESOURCES']); acr = json.loads(os.environ['ACR']); aoai = json.loads(os.environ['AZURE_OPEN_AI'])
+cosmos = json.loads(os.environ['COSMOS']); storage = json.loads(os.environ['STORAGE']); vnet = json.loads(os.environ['VNET'])
+private_endpoints = json.loads(os.environ['PRIVATE_ENDPOINTS']); zones = json.loads(os.environ['PRIVATE_DNS_ZONES']); environment = json.loads(os.environ['MANAGED_ENVIRONMENT'])
+network_security_groups = json.loads(os.environ['NETWORK_SECURITY_GROUPS'])
+cosmos_links = json.loads(os.environ['COSMOS_DNS_LINKS']); storage_links = json.loads(os.environ['STORAGE_DNS_LINKS'])
+cosmos_groups = json.loads(os.environ['COSMOS_DNS_GROUPS']); storage_groups = json.loads(os.environ['STORAGE_DNS_GROUPS'])
+cosmos_records = json.loads(os.environ['COSMOS_DNS_RECORDS']); storage_records = json.loads(os.environ['STORAGE_DNS_RECORDS'])
+assignments = [item for group in json.loads(os.environ['ASSIGNMENTS']) for item in group]
+cosmos_assignments = json.loads(os.environ['COSMOS_SQL_ASSIGNMENTS'])
+expected_apps = {os.environ['FRONTEND_APP_NAME']: (True, 3000, 'csa-workbench-frontend'), os.environ['API_APP_NAME']: (True, 8000, 'csa-workbench-api'), os.environ['RUNTIME_APP_NAME']: (False, 8080, 'csa-workbench-runtime')}
+if not isinstance(apps, list) or {a.get('name') for a in apps} != set(expected_apps): raise SystemExit('Container App inventory drifted')
+if not isinstance(identities, list) or {i.get('name') for i in identities} != {os.environ['FRONTEND_IDENTITY_NAME'], os.environ['API_IDENTITY_NAME'], os.environ['RUNTIME_IDENTITY_NAME']}: raise SystemExit('managed identity inventory drifted')
+for app in apps:
+    external, port, repository = expected_apps[app['name']]; p = app.get('properties', {}); template = p.get('template', {}); containers = template.get('containers', [])
+    ingress = p.get('configuration', {}).get('ingress', {})
+    expected_identity = {'csa-workbench-frontend': os.environ['FRONTEND_IDENTITY_NAME'], 'csa-workbench-api': os.environ['API_IDENTITY_NAME'], 'csa-workbench-runtime': os.environ['RUNTIME_IDENTITY_NAME']}[repository]
+    expected_identity_id = next(identity.get('id') for identity in identities if identity.get('name') == expected_identity)
+    if p.get('provisioningState') != 'Succeeded' or p.get('workloadProfileName') != 'Consumption' or ingress.get('external') is not external or ingress.get('targetPort') != port or ingress.get('transport', '').lower() != 'auto' or template.get('scale') != {'minReplicas': 0, 'maxReplicas': 1} or len(containers) != 1 or containers[0].get('image', '').split('/')[-1] != f'{repository}:{os.environ["SHA"]}' or set(app.get('identity', {}).get('userAssignedIdentities', {})) != {expected_identity_id} or p.get('configuration', {}).get('registries') != [{'server': f'{os.environ["ACR_NAME"]}.azurecr.io', 'identity': expected_identity_id}]: raise SystemExit('Container App identity, registry, or profile drifted')
+    if app['name'] == os.environ['RUNTIME_APP_NAME']:
+        runtime_env = {item.get('name'): item.get('value') for item in containers[0].get('env', []) if isinstance(item, dict)}
+        endpoint = aoai.get('properties', {}).get('endpoint')
+        if runtime_env.get('AZURE_DEPLOYMENT') != os.environ['MODEL_DEPLOYMENT_NAME'] or runtime_env.get('AZURE_ENDPOINT') != f'{endpoint.rstrip("/")}/openai/v1/': raise SystemExit('runtime Azure OpenAI binding drifted')
+if not isinstance(deployments, list) or len(deployments) != 1: raise SystemExit('Azure OpenAI deployment inventory drifted')
+d = deployments[0]
+model = d.get('properties', {}).get('model', {})
+if d.get('name') != os.environ['MODEL_DEPLOYMENT_NAME'] or d.get('properties', {}).get('provisioningState') != 'Succeeded' or model.get('format') != 'OpenAI' or d.get('sku', {}).get('name') != os.environ['MODEL_SKU_NAME'] or d.get('sku', {}).get('capacity') != int(os.environ['MODEL_CAPACITY']) or model.get('name') != os.environ['MODEL_NAME'] or model.get('version') != os.environ['MODEL_VERSION']: raise SystemExit('Azure OpenAI model profile drifted')
+if acr.get('name') != os.environ['ACR_NAME'] or acr.get('sku', {}).get('name') != 'Basic' or acr.get('adminUserEnabled') is not False: raise SystemExit('Container Registry profile drifted')
+if aoai.get('name') != os.environ['AOAI_NAME'] or aoai.get('kind') != 'OpenAI' or aoai.get('sku', {}).get('name') != 'S0' or aoai.get('properties', {}).get('disableLocalAuth') is not True: raise SystemExit('Azure OpenAI account profile drifted')
+if cosmos.get('disableLocalAuth') is not True or cosmos.get('publicNetworkAccess') != 'Disabled': raise SystemExit('Cosmos authentication/network profile drifted')
+if storage.get('publicNetworkAccess') != 'Disabled' or storage.get('allowSharedKeyAccess') is not False or storage.get('allowBlobPublicAccess') is not False: raise SystemExit('Storage authentication/public-blob profile drifted')
+subnets = {subnet.get('name'): subnet for subnet in vnet.get('subnets', [])}
+if vnet.get('name') != os.environ['VNET_NAME'] or vnet.get('addressSpace', {}).get('addressPrefixes') != ['10.42.0.0/24'] or set(subnets) != {'aca-infrastructure', 'private-endpoints'} or subnets['aca-infrastructure'].get('addressPrefix') != '10.42.0.0/27' or subnets['private-endpoints'].get('addressPrefix') != '10.42.0.32/27' or subnets['private-endpoints'].get('privateEndpointNetworkPolicies') != 'Disabled': raise SystemExit('virtual network profile drifted')
+expected_environment_id = f'/subscriptions/{os.environ["SUBSCRIPTION_ID"]}/resourceGroups/{os.environ["RESOURCE_GROUP"]}/providers/Microsoft.App/managedEnvironments/{os.environ["ENVIRONMENT_NAME"]}'.lower()
+expected_subnet = f'/subscriptions/{os.environ["SUBSCRIPTION_ID"]}/resourceGroups/{os.environ["RESOURCE_GROUP"]}/providers/Microsoft.Network/virtualNetworks/{os.environ["VNET_NAME"]}/subnets/aca-infrastructure'.lower()
+if environment.get('name') != os.environ['ENVIRONMENT_NAME'] or environment.get('properties', {}).get('vnetConfiguration', {}).get('infrastructureSubnetId', '').lower() != expected_subnet or any(app.get('properties', {}).get('managedEnvironmentId', '').lower() != expected_environment_id for app in apps): raise SystemExit('Container Apps environment private-network profile drifted')
+expected_endpoints = {os.environ['COSMOS_PRIVATE_ENDPOINT_NAME'], os.environ['STORAGE_PRIVATE_ENDPOINT_NAME']}
+if not isinstance(private_endpoints, list) or {endpoint.get('name') for endpoint in private_endpoints} != expected_endpoints: raise SystemExit('private endpoint inventory drifted')
+nic_names = set()
+for endpoint in private_endpoints:
+    interfaces = endpoint.get('networkInterfaces')
+    if not isinstance(interfaces, list) or len(interfaces) != 1 or not isinstance(interfaces[0].get('id'), str): raise SystemExit('private endpoint NIC inventory drifted')
+    nic_names.add(interfaces[0]['id'].rstrip('/').split('/')[-1].lower())
+if len(nic_names) != 2: raise SystemExit('private endpoint NIC inventory drifted')
+private_subnet = f'/subscriptions/{os.environ["SUBSCRIPTION_ID"]}/resourceGroups/{os.environ["RESOURCE_GROUP"]}/providers/Microsoft.Network/virtualNetworks/{os.environ["VNET_NAME"]}/subnets/private-endpoints'.lower()
+expected_targets = {os.environ['COSMOS_PRIVATE_ENDPOINT_NAME']: (f'/subscriptions/{os.environ["SUBSCRIPTION_ID"]}/resourceGroups/{os.environ["RESOURCE_GROUP"]}/providers/Microsoft.DocumentDB/databaseAccounts/{os.environ["COSMOS_ACCOUNT_NAME"]}'.lower(), 'Sql'), os.environ['STORAGE_PRIVATE_ENDPOINT_NAME']: (f'/subscriptions/{os.environ["SUBSCRIPTION_ID"]}/resourceGroups/{os.environ["RESOURCE_GROUP"]}/providers/Microsoft.Storage/storageAccounts/{os.environ["STORAGE_ACCOUNT_NAME"]}'.lower(), 'blob')}
+for endpoint in private_endpoints:
+    target, group = expected_targets[endpoint['name']]; connections = endpoint.get('privateLinkServiceConnections', [])
+    if endpoint.get('provisioningState') != 'Succeeded' or endpoint.get('subnet', {}).get('id', '').lower() != private_subnet or len(connections) != 1 or connections[0].get('privateLinkServiceId', '').lower() != target or connections[0].get('groupIds') != [group] or connections[0].get('privateLinkServiceConnectionState', {}).get('status', '').lower() != 'approved': raise SystemExit('private endpoint wiring drifted')
+if not isinstance(zones, list) or {zone.get('name') for zone in zones} != {os.environ['COSMOS_PRIVATE_DNS_ZONE'], os.environ['STORAGE_PRIVATE_DNS_ZONE']}: raise SystemExit('private DNS zone inventory drifted')
+vnet_id = f'/subscriptions/{os.environ["SUBSCRIPTION_ID"]}/resourceGroups/{os.environ["RESOURCE_GROUP"]}/providers/Microsoft.Network/virtualNetworks/{os.environ["VNET_NAME"]}'.lower()
+if not isinstance(network_security_groups, list): raise SystemExit('tenant-governance NSG profile drifted')
+if network_security_groups:
+    expected_nsgs = {f'{os.environ["VNET_NAME"]}-aca-infrastructure-nsg-{os.environ["LOCATION"]}'.lower(), f'{os.environ["VNET_NAME"]}-private-endpoints-nsg-{os.environ["LOCATION"]}'.lower()}
+    if len(network_security_groups) != len(expected_nsgs) or {nsg.get('name', '').lower() for nsg in network_security_groups} != expected_nsgs or any(nsg.get('provisioningState') != 'Succeeded' or nsg.get('securityRules') != [] or nsg.get('networkInterfaces') not in (None, []) for nsg in network_security_groups): raise SystemExit('tenant-governance NSG profile drifted')
+def verify_link(links, zone):
+    if len(links) != 1 or links[0].get('name') != os.environ['PRIVATE_DNS_VNET_LINK_NAME'] or links[0].get('provisioningState') != 'Succeeded' or links[0].get('virtualNetworkLinkState') != 'Completed' or links[0].get('registrationEnabled') is not False or links[0].get('virtualNetwork', {}).get('id', '').lower() != vnet_id: raise SystemExit(f'private DNS VNet link drifted: {zone}')
+def verify_group(groups, zone, records):
+    expected_zone_id = f'/subscriptions/{os.environ["SUBSCRIPTION_ID"]}/resourceGroups/{os.environ["RESOURCE_GROUP"]}/providers/Microsoft.Network/privateDnsZones/{zone}'.lower()
+    if len(groups) != 1 or groups[0].get('name') != 'default' or groups[0].get('provisioningState') != 'Succeeded': raise SystemExit(f'private DNS zone group drifted: {zone}')
+    configs = groups[0].get('privateDnsZoneConfigs', [])
+    if len(configs) != 1 or configs[0].get('privateDnsZoneId', '').lower() != expected_zone_id or not isinstance(configs[0].get('recordSets'), list) or {record.get('recordSetName') for record in configs[0]['recordSets']} != records: raise SystemExit(f'private DNS zone group wiring drifted: {zone}')
+    return {record['recordSetName']: record.get('ipAddresses') for record in configs[0]['recordSets']}
+def verify_records(records, expected, zone):
+    result = {record.get('name'): record.get('aRecords') for record in records}
+    if set(result) != expected or any(not isinstance(values, list) or len(values) != 1 for values in result.values()): raise SystemExit(f'private DNS A-record inventory drifted: {zone}')
+    return {name: [entry.get('ipv4Address') for entry in values] for name, values in result.items()}
+verify_link(cosmos_links, os.environ['COSMOS_PRIVATE_DNS_ZONE']); verify_link(storage_links, os.environ['STORAGE_PRIVATE_DNS_ZONE'])
+cosmos_names = {os.environ['COSMOS_ACCOUNT_NAME'], f'{os.environ["COSMOS_ACCOUNT_NAME"]}-{os.environ["LOCATION"]}'}
+storage_names = {os.environ['STORAGE_ACCOUNT_NAME']}
+cosmos_group = verify_group(cosmos_groups, os.environ['COSMOS_PRIVATE_DNS_ZONE'], cosmos_names); storage_group = verify_group(storage_groups, os.environ['STORAGE_PRIVATE_DNS_ZONE'], storage_names)
+if {name: [entry.get('ipAddress') for entry in values] for name, values in cosmos_group.items()} != verify_records(cosmos_records, cosmos_names, os.environ['COSMOS_PRIVATE_DNS_ZONE']) or {name: [entry.get('ipAddress') for entry in values] for name, values in storage_group.items()} != verify_records(storage_records, storage_names, os.environ['STORAGE_PRIVATE_DNS_ZONE']): raise SystemExit('private DNS A-record wiring drifted')
+expected_resources = {
+  ('microsoft.app/managedenvironments', os.environ['ENVIRONMENT_NAME'].lower()), ('microsoft.app/containerapps', os.environ['FRONTEND_APP_NAME'].lower()), ('microsoft.app/containerapps', os.environ['API_APP_NAME'].lower()), ('microsoft.app/containerapps', os.environ['RUNTIME_APP_NAME'].lower()),
+  ('microsoft.managedidentity/userassignedidentities', os.environ['FRONTEND_IDENTITY_NAME'].lower()), ('microsoft.managedidentity/userassignedidentities', os.environ['API_IDENTITY_NAME'].lower()), ('microsoft.managedidentity/userassignedidentities', os.environ['RUNTIME_IDENTITY_NAME'].lower()),
+  ('microsoft.containerregistry/registries', os.environ['ACR_NAME'].lower()), ('microsoft.cognitiveservices/accounts', os.environ['AOAI_NAME'].lower()), ('microsoft.documentdb/databaseaccounts', os.environ['COSMOS_ACCOUNT_NAME'].lower()), ('microsoft.storage/storageaccounts', os.environ['STORAGE_ACCOUNT_NAME'].lower()), ('microsoft.network/virtualnetworks', os.environ['VNET_NAME'].lower()), ('microsoft.network/privateendpoints', os.environ['COSMOS_PRIVATE_ENDPOINT_NAME'].lower()), ('microsoft.network/privateendpoints', os.environ['STORAGE_PRIVATE_ENDPOINT_NAME'].lower()), ('microsoft.network/privatednszones', os.environ['COSMOS_PRIVATE_DNS_ZONE'].lower()), ('microsoft.network/privatednszones', os.environ['STORAGE_PRIVATE_DNS_ZONE'].lower()),
+}
+expected_resources |= {('microsoft.network/networkinterfaces', name) for name in nic_names}
+if network_security_groups:
+    expected_resources |= {('microsoft.network/networksecuritygroups', name) for name in expected_nsgs}
+actual_resources = {(r.get('type', '').lower(), r.get('name', '').lower()) for r in resources if isinstance(r, dict)}
+allowed_children = {('microsoft.documentdb/databaseaccounts/sqldatabases', f'{os.environ["COSMOS_ACCOUNT_NAME"]}/{os.environ["DATABASE_NAME"]}'.lower()), ('microsoft.documentdb/databaseaccounts/sqldatabases/containers', f'{os.environ["COSMOS_ACCOUNT_NAME"]}/{os.environ["DATABASE_NAME"]}/appstate'.lower()), ('microsoft.cognitiveservices/accounts/deployments', f'{os.environ["AOAI_NAME"]}/{os.environ["MODEL_DEPLOYMENT_NAME"]}'.lower()), ('microsoft.network/privatednszones/virtualnetworklinks', f'{os.environ["COSMOS_PRIVATE_DNS_ZONE"]}/{os.environ["PRIVATE_DNS_VNET_LINK_NAME"]}'.lower()), ('microsoft.network/privatednszones/virtualnetworklinks', f'{os.environ["STORAGE_PRIVATE_DNS_ZONE"]}/{os.environ["PRIVATE_DNS_VNET_LINK_NAME"]}'.lower()), ('microsoft.network/privateendpoints/privatednszonegroups', f'{os.environ["COSMOS_PRIVATE_ENDPOINT_NAME"]}/default'.lower()), ('microsoft.network/privateendpoints/privatednszonegroups', f'{os.environ["STORAGE_PRIVATE_ENDPOINT_NAME"]}/default'.lower()), ('microsoft.storage/storageaccounts/blobservices', f'{os.environ["STORAGE_ACCOUNT_NAME"]}/default'.lower()), ('microsoft.storage/storageaccounts/blobservices/containers', f'{os.environ["STORAGE_ACCOUNT_NAME"]}/default/engagement-artifacts'.lower())}
+if not expected_resources <= actual_resources or any(resource not in expected_resources | allowed_children for resource in actual_resources): raise SystemExit('required resource inventory drifted')
+rg_scope = f'/subscriptions/{os.environ["SUBSCRIPTION_ID"]}/resourceGroups/{os.environ["RESOURCE_GROUP"]}/'.lower()
+if any(not item.get('scope', '').lower().startswith(rg_scope) for item in assignments): raise SystemExit('managed identity role assignment escapes the resource group')
+expected_roles = {(f'{rg_scope}providers/Microsoft.ContainerRegistry/registries/{os.environ["ACR_NAME"]}'.lower(), 'acrpull', os.environ['FRONTEND_PRINCIPAL'].lower()), (f'{rg_scope}providers/Microsoft.ContainerRegistry/registries/{os.environ["ACR_NAME"]}'.lower(), 'acrpull', os.environ['API_PRINCIPAL'].lower()), (f'{rg_scope}providers/Microsoft.ContainerRegistry/registries/{os.environ["ACR_NAME"]}'.lower(), 'acrpull', os.environ['RUNTIME_PRINCIPAL'].lower()), (f'{rg_scope}providers/Microsoft.Storage/storageAccounts/{os.environ["STORAGE_ACCOUNT_NAME"]}'.lower(), 'storage blob data contributor', os.environ['API_PRINCIPAL'].lower()), (f'{rg_scope}providers/Microsoft.CognitiveServices/accounts/{os.environ["AOAI_NAME"]}'.lower(), 'cognitive services openai user', os.environ['RUNTIME_PRINCIPAL'].lower())}
+actual_roles = {(item.get('scope', '').lower(), item.get('roleDefinitionName', '').lower(), item.get('principalId', '').lower()) for item in assignments}
+if actual_roles != expected_roles: raise SystemExit('managed identity role assignments drifted')
+cosmos_scope = f'/subscriptions/{os.environ["SUBSCRIPTION_ID"]}/resourceGroups/{os.environ["RESOURCE_GROUP"]}/providers/Microsoft.DocumentDB/databaseAccounts/{os.environ["COSMOS_ACCOUNT_NAME"]}'
+expected_cosmos = {(f'{cosmos_scope}/sqlRoleDefinitions/00000000-0000-0000-0000-000000000002', cosmos_scope, os.environ['API_PRINCIPAL']), (f'{cosmos_scope}/sqlRoleDefinitions/00000000-0000-0000-0000-000000000002', cosmos_scope, os.environ['RUNTIME_PRINCIPAL'])}
+actual_cosmos = {(item.get('roleDefinitionId', ''), item.get('scope', ''), item.get('principalId', '')) for item in cosmos_assignments}
+if actual_cosmos != expected_cosmos: raise SystemExit('Cosmos SQL role assignments drifted')
+PY
+}
+
+make_plan
+foundation_command
+if [[ "$ACTION" == 'plan' ]]; then
+  if [[ "$RECOVERY_STATE" != 'incompatible' ]]; then
+    echo 'Running foundation what-if (read-only; it cannot preview later Entra creation, ACR builds, or app deployment for a new instance).'
+    deployment_what_if "${FOUNDATION[@]}"
+  fi
+  echo 'PLAN_PAYLOAD='
+  echo "$PLAN_PAYLOAD"
+  echo "PLAN_ID=$PLAN_ID"
+  echo "CONFIRM=apply:$PLAN_ID:$RESOURCE_GROUP"
+  exit 0
 fi
 
-echo "=== RFP Agent Deployment ==="
-echo "Resource Group:  $RG"
-echo "Location:        $LOCATION"
-echo "ACR:             $ACR_NAME"
-echo "Session Pool:    $SESSION_POOL_NAME"
-echo "App:             $APP_NAME"
-echo "API Auth:        $API_AUTH_REQUIRED"
-if [ -n "$APPLICATIONINSIGHTS_CONNECTION_STRING" ]; then
-    echo "Tracing:         enabled"
-else
-    echo "Tracing:         provision App Insights"
-fi
-echo ""
+EXPECTED_CONFIRMATION="apply:${PLAN_ID}:${RESOURCE_GROUP}"
+[[ "$CONFIRMATION" == "$EXPECTED_CONFIRMATION" ]] || fail "confirmation does not match current plan; expected $EXPECTED_CONFIRMATION"
 
-# ── 1. Resource Group ────────────────────────────────────────────────────
-echo ">>> Creating resource group..."
-az group create --name "$RG" --location "$LOCATION" -o none
+# Re-read every mutable precondition after intent confirmation and before mutation.
+make_plan
+foundation_command
+[[ "$CONFIRMATION" == "apply:${PLAN_ID}:${RESOURCE_GROUP}" ]] || fail 'confirmation is stale after preflight recomputation'
+delete_approved_recovery_targets
+deployment_what_if "${FOUNDATION[@]}"
+"${FOUNDATION[@]}" --only-show-errors >/dev/null
 
-# ── 1b. Observability (Application Insights + Log Analytics) ───────────────
-echo ">>> Ensuring Log Analytics workspace..."
-az monitor log-analytics workspace create \
-    --resource-group "$RG" \
-    --workspace-name "$LOG_ANALYTICS_WORKSPACE_NAME" \
-    --location "$LOCATION" \
-    -o none
+ENVIRONMENT_DOMAIN="$(foundation_output environmentDefaultDomain)"
+ACR_SERVER="$(foundation_output acrLoginServer)"
+ACR_NAME="$(foundation_output acrName)"
+AOAI_NAME="$(foundation_output azureOpenAiName)"
+AOAI_ENDPOINT="$(foundation_output azureOpenAiEndpoint)"
+FRONTEND_IDENTITY_ID="$(foundation_output frontendIdentityId)"
+API_IDENTITY_ID="$(foundation_output apiIdentityId)"
+RUNTIME_IDENTITY_ID="$(foundation_output runtimeIdentityId)"
+API_PRINCIPAL_ID="$(foundation_output apiIdentityPrincipalId)"
+COSMOS_ACCOUNT_NAME="$(foundation_output cosmosAccountName)"
+STORAGE_ACCOUNT_NAME="$(foundation_output storageAccountName)"
+[[ -n "$ENVIRONMENT_DOMAIN" && -n "$ACR_SERVER" && -n "$ACR_NAME" && -n "$AOAI_NAME" && -n "$API_PRINCIPAL_ID" ]] || fail 'foundation deployment did not return required outputs'
+FRONTEND_URL="https://${FRONTEND_APP_NAME}.${ENVIRONMENT_DOMAIN}"
+API_URL="https://${API_APP_NAME}.${ENVIRONMENT_DOMAIN}"
+RUNTIME_FQDN="${RUNTIME_APP_NAME}.internal.${ENVIRONMENT_DOMAIN}"
+ENTRA_JSON="$(python3 infra/entra.py --instance-slug "$INSTANCE_SLUG" --tenant-id "$TENANT_ID" --frontend-redirect-uri "$FRONTEND_URL" --api-uami-principal-id "$API_PRINCIPAL_ID")"
+API_CLIENT_ID="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["api_client_id"])' <<<"$ENTRA_JSON")"
+WEB_CLIENT_ID="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["web_client_id"])' <<<"$ENTRA_JSON")"
+RUNTIME_CLIENT_ID="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["runtime_client_id"])' <<<"$ENTRA_JSON")"
 
-LOG_ANALYTICS_WORKSPACE_ID=$(az monitor log-analytics workspace show \
-    --resource-group "$RG" \
-    --workspace-name "$LOG_ANALYTICS_WORKSPACE_NAME" \
-    --query id -o tsv)
-
-LOG_ANALYTICS_SHARED_KEY=$(az monitor log-analytics workspace get-shared-keys \
-    --resource-group "$RG" \
-    --workspace-name "$LOG_ANALYTICS_WORKSPACE_NAME" \
-    --query primarySharedKey -o tsv)
-
-if [ -z "$APPLICATIONINSIGHTS_CONNECTION_STRING" ]; then
-    echo ">>> Ensuring Application Insights CLI extension is installed..."
-    az extension add --name application-insights --upgrade -y >/dev/null
-
-    if ! az monitor app-insights component show \
-        --app "$APPINSIGHTS_NAME" \
-        --resource-group "$RG" \
-        -o none >/dev/null 2>&1; then
-        echo ">>> Creating Application Insights resource..."
-        az monitor app-insights component create \
-            --app "$APPINSIGHTS_NAME" \
-            --resource-group "$RG" \
-            --location "$LOCATION" \
-            --workspace "$LOG_ANALYTICS_WORKSPACE_ID" \
-            -o none
-    else
-        echo ">>> Reusing existing Application Insights resource..."
-    fi
-
-    APPLICATIONINSIGHTS_CONNECTION_STRING=$(az monitor app-insights component show \
-        --app "$APPINSIGHTS_NAME" \
-        --resource-group "$RG" \
-        --query connectionString -o tsv)
-
-    if [ -z "$APPLICATIONINSIGHTS_CONNECTION_STRING" ]; then
-        echo "ERROR: Failed to provision Application Insights or retrieve its connection string."
-        exit 1
-    fi
-fi
-
-if [ -n "$APPLICATIONINSIGHTS_CONNECTION_STRING" ]; then
-    echo "    App Insights: $APPINSIGHTS_NAME"
-fi
-
-# ── 2. User-Assigned Managed Identity ────────────────────────────────────
-echo ">>> Creating managed identity..."
-az identity create --name "$IDENTITY_NAME" --resource-group "$RG" -o none
-
-IDENTITY_ID=$(az identity show --name "$IDENTITY_NAME" --resource-group "$RG" --query id -o tsv)
-IDENTITY_CLIENT_ID=$(az identity show --name "$IDENTITY_NAME" --resource-group "$RG" --query clientId -o tsv)
-IDENTITY_PRINCIPAL_ID=$(az identity show --name "$IDENTITY_NAME" --resource-group "$RG" --query principalId -o tsv)
-
-echo "    Identity Client ID: $IDENTITY_CLIENT_ID"
-
-# ── 3. Azure Container Registry ─────────────────────────────────────────
-echo ">>> Creating container registry..."
-az acr create --name "$ACR_NAME" --resource-group "$RG" --sku Basic --admin-enabled false -o none
-
-ACR_LOGIN_SERVER=$(az acr show --name "$ACR_NAME" --resource-group "$RG" --query loginServer -o tsv)
-echo "    ACR Login Server: $ACR_LOGIN_SERVER"
-
-# Grant AcrPull to the managed identity
-echo ">>> Granting AcrPull to managed identity..."
-ACR_ID=$(az acr show --name "$ACR_NAME" --resource-group "$RG" --query id -o tsv)
-az role assignment create \
-    --assignee-object-id "$IDENTITY_PRINCIPAL_ID" \
-    --assignee-principal-type ServicePrincipal \
-    --role AcrPull \
-    --scope "$ACR_ID" \
-    -o none
-
-# ── 4. Cognitive Services role (Azure OpenAI + Content Understanding) ────
-AZURE_ENDPOINT="${AZURE_ENDPOINT:-}"
-if [ -z "$AZURE_ENDPOINT" ]; then
-    echo "ERROR: AZURE_ENDPOINT must be set"
-    exit 1
-fi
-
-# Cognitive Services User covers both OpenAI and Content Understanding
-echo ">>> Granting Cognitive Services User to managed identity..."
-AOAI_RESOURCE_NAME=$(echo "$AZURE_ENDPOINT" | sed -n 's|https://\(.*\)\.cognitiveservices.*|\1|p')
-if [ -z "$AOAI_RESOURCE_NAME" ]; then
-    # Try Foundry-style endpoint: https://name.services.ai.azure.com/
-    AOAI_RESOURCE_NAME=$(echo "$AZURE_ENDPOINT" | sed -n 's|https://\(.*\)\.services\.ai\.azure\.com.*|\1|p')
-fi
-if [ -n "$AOAI_RESOURCE_NAME" ]; then
-    AOAI_ID=$(az cognitiveservices account list --resource-group "$RG" \
-        --query "[?name=='$AOAI_RESOURCE_NAME'].id" -o tsv 2>/dev/null || true)
-    if [ -z "$AOAI_ID" ]; then
-        echo "    Note: Cognitive Services resource not found in $RG. Assigning at subscription scope."
-        az role assignment create \
-            --assignee-object-id "$IDENTITY_PRINCIPAL_ID" \
-            --assignee-principal-type ServicePrincipal \
-            --role "Cognitive Services User" \
-            --scope "/subscriptions/$(az account show --query id -o tsv)" \
-            -o none
-    else
-        az role assignment create \
-            --assignee-object-id "$IDENTITY_PRINCIPAL_ID" \
-            --assignee-principal-type ServicePrincipal \
-            --role "Cognitive Services User" \
-            --scope "$AOAI_ID" \
-            -o none
-    fi
-else
-    echo "ERROR: Could not parse Cognitive Services resource name from AZURE_ENDPOINT=$AZURE_ENDPOINT"
-    exit 1
-fi
-
-# ── 4b. ADLS Gen2 Storage ────────────────────────────────────────────────
-echo ">>> Creating ADLS Gen2 storage account..."
-az storage account create \
-    --name "$ADLS_ACCOUNT_NAME" \
-    --resource-group "$RG" \
-    --location "$LOCATION" \
-    --sku Standard_LRS \
-    --kind StorageV2 \
-    --hns true \
-    -o none
-
-echo ">>> Ensuring ADLS public network access is enabled..."
-az storage account update \
-    --name "$ADLS_ACCOUNT_NAME" \
-    --resource-group "$RG" \
-    --public-network-access Enabled \
-    -o none
-
-echo ">>> Creating ADLS filesystem..."
-az storage fs create \
-    --name "$ADLS_FILESYSTEM" \
-    --account-name "$ADLS_ACCOUNT_NAME" \
-    --auth-mode login \
-    -o none 2>/dev/null || true  # ignore "already exists"
-
-echo ">>> Granting Storage Blob Data Contributor to managed identity on ADLS..."
-ADLS_ID=$(az storage account show --name "$ADLS_ACCOUNT_NAME" --resource-group "$RG" --query id -o tsv)
-az role assignment create \
-    --assignee-object-id "$IDENTITY_PRINCIPAL_ID" \
-    --assignee-principal-type ServicePrincipal \
-    --role "Storage Blob Data Contributor" \
-    --scope "$ADLS_ID" \
-    -o none
-
-# ── 4c. Azure AI Search (Foundry IQ agentic retrieval) ────────────────
-SEARCH_NAME="${PREFIX}-srch"
-echo ">>> Creating Azure AI Search service..."
-az search service create \
-    --name "$SEARCH_NAME" \
-    --resource-group "$RG" \
-    --location "$LOCATION" \
-    --sku basic \
-    --partition-count 1 \
-    --replica-count 1 \
-    -o none
-
-SEARCH_ENDPOINT="https://${SEARCH_NAME}.search.windows.net"
-echo "    Search endpoint: $SEARCH_ENDPOINT"
-
-# Grant Search roles to the managed identity
-echo ">>> Granting Search roles to managed identity..."
-SEARCH_ID=$(az search service show --name "$SEARCH_NAME" --resource-group "$RG" --query id -o tsv)
-az role assignment create \
-    --assignee-object-id "$IDENTITY_PRINCIPAL_ID" \
-    --assignee-principal-type ServicePrincipal \
-    --role "Search Index Data Reader" \
-    --scope "$SEARCH_ID" \
-    -o none
-az role assignment create \
-    --assignee-object-id "$IDENTITY_PRINCIPAL_ID" \
-    --assignee-principal-type ServicePrincipal \
-    --role "Search Service Contributor" \
-    --scope "$SEARCH_ID" \
-    -o none
-
-# ── 5. Container Apps Environment ────────────────────────────────────────
-if az containerapp env show \
-    --name "$ENV_NAME" \
-    --resource-group "$RG" \
-    -o none >/dev/null 2>&1; then
-    echo ">>> Reusing Container Apps environment..."
-else
-    echo ">>> Creating Container Apps environment..."
-    az containerapp env create \
-        --name "$ENV_NAME" \
-        --resource-group "$RG" \
-        --location "$LOCATION" \
-        --logs-workspace-id "$LOG_ANALYTICS_WORKSPACE_ID" \
-        --logs-workspace-key "$LOG_ANALYTICS_SHARED_KEY" \
-        -o none
-fi
-
-# ── 6. Build & Push Session Container Image ─────────────────────────────
-echo ">>> Building session container image..."
-SESSION_IMAGE="$ACR_LOGIN_SERVER/tax-session:$SHA"
-az acr build \
-    --registry "$ACR_NAME" \
-    --image "tax-session:$SHA" \
-    --image "tax-session:latest" \
-    --file session-container/Dockerfile \
-    session-container/ \
-    -o none
-
-# ── 7. Create Session Pool (Custom Container) ───────────────────────────
-echo ">>> Creating session pool..."
-
-# Get the environment ID
-ENV_ID=$(az containerapp env show --name "$ENV_NAME" --resource-group "$RG" --query id -o tsv)
-
-if ! az containerapp sessionpool create \
-    --name "$SESSION_POOL_NAME" \
-    --resource-group "$RG" \
-    --location "$LOCATION" \
-    --environment "$ENV_ID" \
-    --container-type CustomContainer \
-    --image "$SESSION_IMAGE" \
-    --registry-server "$ACR_LOGIN_SERVER" \
-    --registry-identity "$IDENTITY_ID" \
-    --target-port 8080 \
-    --cooldown-period 300 \
-    --network-status EgressEnabled \
-    --max-sessions 20 \
-    --ready-sessions "$SESSION_READY_SESSIONS" \
-    --cpu 1.0 --memory 2Gi \
-    --env-vars \
-        "AZURE_ENDPOINT=$AZURE_ENDPOINT" \
-        "AZURE_DEPLOYMENT=$AZURE_DEPLOYMENT" \
-        "AZURE_SEARCH_ENDPOINT=$SEARCH_ENDPOINT" \
-        "AZURE_SEARCH_KB_NAME=$AZURE_SEARCH_KB_NAME" \
-        "ADLS_ACCOUNT_NAME=$ADLS_ACCOUNT_NAME" \
-        "ADLS_FILESYSTEM=$ADLS_FILESYSTEM" \
-        "AZURE_CLIENT_ID=$IDENTITY_CLIENT_ID" \
-        "APPLICATIONINSIGHTS_CONNECTION_STRING=$APPLICATIONINSIGHTS_CONNECTION_STRING" \
-        "OTEL_SERVICE_NAME=$OTEL_SERVICE_NAME" \
-        "OTEL_SERVICE_NAMESPACE=$OTEL_SERVICE_NAMESPACE" \
-        "OTEL_SERVICE_VERSION=$OTEL_SERVICE_VERSION" \
-        "OTEL_DEPLOYMENT_ENVIRONMENT=$OTEL_DEPLOYMENT_ENVIRONMENT" \
-    -o none 2>/dev/null; then
-    echo "    Session pool exists, updating..."
-    az containerapp sessionpool update \
-        --name "$SESSION_POOL_NAME" \
-        --resource-group "$RG" \
-        --image "$SESSION_IMAGE" \
-        --cooldown-period 300 \
-        --max-sessions 20 \
-        --ready-sessions "$SESSION_READY_SESSIONS" \
-        --env-vars \
-            "AZURE_ENDPOINT=$AZURE_ENDPOINT" \
-            "AZURE_DEPLOYMENT=$AZURE_DEPLOYMENT" \
-            "AZURE_SEARCH_ENDPOINT=$SEARCH_ENDPOINT" \
-            "AZURE_SEARCH_KB_NAME=$AZURE_SEARCH_KB_NAME" \
-            "ADLS_ACCOUNT_NAME=$ADLS_ACCOUNT_NAME" \
-            "ADLS_FILESYSTEM=$ADLS_FILESYSTEM" \
-            "AZURE_CLIENT_ID=$IDENTITY_CLIENT_ID" \
-            "APPLICATIONINSIGHTS_CONNECTION_STRING=$APPLICATIONINSIGHTS_CONNECTION_STRING" \
-            "OTEL_SERVICE_NAME=$OTEL_SERVICE_NAME" \
-            "OTEL_SERVICE_NAMESPACE=$OTEL_SERVICE_NAMESPACE" \
-            "OTEL_SERVICE_VERSION=$OTEL_SERVICE_VERSION" \
-            "OTEL_DEPLOYMENT_ENVIRONMENT=$OTEL_DEPLOYMENT_ENVIRONMENT" \
-        -o none
-fi
-
-POOL_ID=$(az containerapp sessionpool show \
-    --name "$SESSION_POOL_NAME" \
-    --resource-group "$RG" \
-    --query id -o tsv)
-
-# The containerapp extension has failed to apply --ready-sessions 0 in practice.
-# Reassert through the ARM resource API and fail loudly if Azure keeps warm sessions.
-az resource update \
-    --ids "$POOL_ID" \
-    --api-version "$SESSION_POOL_API_VERSION" \
-    --set "properties.scaleConfiguration.readySessionInstances=$SESSION_READY_SESSIONS" \
-    -o none
-
-ACTUAL_READY_SESSIONS=$(az containerapp sessionpool show \
-    --name "$SESSION_POOL_NAME" \
-    --resource-group "$RG" \
-    --query "properties.scaleConfiguration.readySessionInstances" -o tsv)
-
-if [ "$ACTUAL_READY_SESSIONS" != "$SESSION_READY_SESSIONS" ]; then
-    echo "ERROR: Session pool ready sessions is $ACTUAL_READY_SESSIONS, expected $SESSION_READY_SESSIONS."
-    exit 1
-fi
-
-POOL_ENDPOINT=$(az containerapp sessionpool show \
-    --name "$SESSION_POOL_NAME" \
-    --resource-group "$RG" \
-    --query "properties.poolManagementEndpoint" -o tsv)
-
-echo "    Pool Management Endpoint: $POOL_ENDPOINT"
-
-# ── 8. Session Executor role (needed by orchestrator to call session pool) ─
-echo ">>> Granting Session Executor to managed identity..."
-az role assignment create \
-    --assignee-object-id "$IDENTITY_PRINCIPAL_ID" \
-    --assignee-principal-type ServicePrincipal \
-    --role "Azure ContainerApps Session Executor" \
-    --scope "$POOL_ID" \
-    -o none
-
-# ── 9. Build & Push Orchestrator Image ───────────────────────────────────
-echo ">>> Building orchestrator image..."
-az acr build \
-    --registry "$ACR_NAME" \
-    --image "tax-orchestrator:$SHA" \
-    --image "tax-orchestrator:latest" \
-    --file Dockerfile \
-    . \
-    -o none
-
-# ── 10. Deploy Orchestrator as Container App ─────────────────────────────
-echo ">>> Deploying orchestrator container app..."
-ORCHESTRATOR_IMAGE="$ACR_LOGIN_SERVER/tax-orchestrator:$SHA"
-
-ORCHESTRATOR_ENV_VARS=(
-    "POOL_MANAGEMENT_ENDPOINT=$POOL_ENDPOINT"
-    "COSMOS_ENDPOINT=$COSMOS_ENDPOINT"
-    "AZURE_ENDPOINT=$AZURE_ENDPOINT"
-    "ADLS_ACCOUNT_NAME=$ADLS_ACCOUNT_NAME"
-    "ADLS_FILESYSTEM=$ADLS_FILESYSTEM"
-    "AZURE_CLIENT_ID=$IDENTITY_CLIENT_ID"
-    "API_AUTH_REQUIRED=$API_AUTH_REQUIRED"
-)
-
-if [ -n "$ENTRA_TENANT_ID" ]; then
-    ORCHESTRATOR_ENV_VARS+=("ENTRA_TENANT_ID=$ENTRA_TENANT_ID")
-fi
-if [ -n "$ENTRA_API_CLIENT_ID" ]; then
-    ORCHESTRATOR_ENV_VARS+=("ENTRA_API_CLIENT_ID=$ENTRA_API_CLIENT_ID")
-fi
-if [ -n "$ENTRA_ALLOWED_AUDIENCES" ]; then
-    ORCHESTRATOR_ENV_VARS+=("ENTRA_ALLOWED_AUDIENCES=$ENTRA_ALLOWED_AUDIENCES")
-fi
-
-if ! az containerapp create \
-    --name "$APP_NAME" \
-    --resource-group "$RG" \
-    --environment "$ENV_NAME" \
-    --image "$ORCHESTRATOR_IMAGE" \
-    --registry-server "$ACR_LOGIN_SERVER" \
-    --registry-identity "$IDENTITY_ID" \
-    --user-assigned "$IDENTITY_ID" \
-    --target-port 8000 \
-    --ingress external \
-    --min-replicas "$ORCHESTRATOR_MIN_REPLICAS" \
-    --max-replicas 3 \
-    --env-vars \
-        "${ORCHESTRATOR_ENV_VARS[@]}" \
-    -o none 2>/dev/null; then
-    echo "    Orchestrator app exists, updating..."
-    az containerapp update \
-        --name "$APP_NAME" \
-        --resource-group "$RG" \
-        --image "$ORCHESTRATOR_IMAGE" \
-        --min-replicas "$ORCHESTRATOR_MIN_REPLICAS" \
-        --max-replicas 3 \
-        --set-env-vars \
-            "${ORCHESTRATOR_ENV_VARS[@]}" \
-        -o none
-fi
-
-if [ -n "$API_KEY" ]; then
-    echo ">>> Setting orchestrator API key secret..."
-    az containerapp secret set \
-        --name "$APP_NAME" \
-        --resource-group "$RG" \
-        --secrets "api-key=$API_KEY" \
-        -o none
-    az containerapp update \
-        --name "$APP_NAME" \
-        --resource-group "$RG" \
-        --set-env-vars "API_KEY=secretref:api-key" \
-        -o none
-fi
-
-APP_URL=$(az containerapp show \
-    --name "$APP_NAME" \
-    --resource-group "$RG" \
-    --query "properties.configuration.ingress.fqdn" -o tsv)
-
-echo "    App URL: https://$APP_URL"
-
-# ── 11. Easy Auth (optional) ─────────────────────────────────────────────
-# Requires ENTRA_TENANT_ID, ENTRA_API_CLIENT_ID, and ENTRA_CLIENT_SECRET to be set.
-# The app registration itself must be created manually — this step only
-# configures Easy Auth on the container app using the existing registration.
-if [ -n "$ENTRA_TENANT_ID" ] && [ -n "$ENTRA_API_CLIENT_ID" ] && [ -n "$ENTRA_CLIENT_SECRET" ]; then
-    echo ">>> Configuring Easy Auth on orchestrator..."
-    # Store the client secret in the container app's secret store so it is
-    # never passed as a CLI flag (which would expose it in process listings).
-    az containerapp secret set \
-        --name "$APP_NAME" --resource-group "$RG" \
-        --secrets "entra-client-secret=$ENTRA_CLIENT_SECRET" \
-        -o none
-    az containerapp auth microsoft update \
-        --name "$APP_NAME" --resource-group "$RG" \
-        --client-id "$ENTRA_API_CLIENT_ID" \
-        --client-secret-setting-name "entra-client-secret" \
-        --issuer "https://login.microsoftonline.com/$ENTRA_TENANT_ID/v2.0" \
-        --yes \
-        -o none
-    az containerapp auth update \
-        --name "$APP_NAME" --resource-group "$RG" \
-        --unauthenticated-client-action Return401 \
-        -o none
-    echo "    Easy Auth enabled."
-else
-    echo ">>> Skipping Easy Auth (ENTRA_TENANT_ID / ENTRA_API_CLIENT_ID / ENTRA_CLIENT_SECRET not set)."
-fi
-
-# ── 12. Build & Push Frontend Image ─────────────────────────────────────
-echo ">>> Building frontend image..."
-FRONTEND_IMAGE="$ACR_LOGIN_SERVER/tax-frontend:$SHA"
-
-# Derive redirect URI from frontend URL if not explicitly provided
-FRONTEND_URL_PREVIEW="${FRONTEND_NAME}.$(az containerapp env show --name "$ENV_NAME" --resource-group "$RG" --query "properties.defaultDomain" -o tsv)"
-RESOLVED_REDIRECT_URI="${ENTRA_REDIRECT_URI:-https://$FRONTEND_URL_PREVIEW}"
-
-az acr build \
-    --registry "$ACR_NAME" \
-    --image "tax-frontend:$SHA" \
-    --image "tax-frontend:latest" \
-    --file frontend/Dockerfile \
-    --build-arg "NEXT_PUBLIC_API_URL=https://$APP_URL" \
-    --build-arg "NEXT_PUBLIC_AUTH_ENABLED=${API_AUTH_REQUIRED}" \
-    --build-arg "NEXT_PUBLIC_ENTRA_TENANT_ID=${ENTRA_TENANT_ID}" \
-    --build-arg "NEXT_PUBLIC_ENTRA_CLIENT_ID=${ENTRA_FRONTEND_CLIENT_ID}" \
-    --build-arg "NEXT_PUBLIC_ENTRA_API_CLIENT_ID=${ENTRA_API_CLIENT_ID}" \
-    --build-arg "NEXT_PUBLIC_ENTRA_API_SCOPES=${ENTRA_API_SCOPES}" \
-    --build-arg "NEXT_PUBLIC_ENTRA_REDIRECT_URI=${RESOLVED_REDIRECT_URI}" \
-    frontend/ \
-    -o none
-
-# ── 13. Deploy Frontend as Container App ────────────────────────────────
-echo ">>> Deploying frontend container app..."
-
-if ! az containerapp create \
-    --name "$FRONTEND_NAME" \
-    --resource-group "$RG" \
-    --environment "$ENV_NAME" \
-    --image "$FRONTEND_IMAGE" \
-    --registry-server "$ACR_LOGIN_SERVER" \
-    --registry-identity "$IDENTITY_ID" \
-    --target-port 3000 \
-    --ingress external \
-    --min-replicas "$FRONTEND_MIN_REPLICAS" \
-    --max-replicas 3 \
-    --cpu 0.25 --memory 0.5Gi \
-    -o none 2>/dev/null; then
-    echo "    Frontend app exists, updating..."
-    az containerapp update \
-        --name "$FRONTEND_NAME" \
-        --resource-group "$RG" \
-        --image "$FRONTEND_IMAGE" \
-        --min-replicas "$FRONTEND_MIN_REPLICAS" \
-        --max-replicas 3 \
-        -o none
-fi
-
-FRONTEND_URL=$(az containerapp show \
-    --name "$FRONTEND_NAME" \
-    --resource-group "$RG" \
-    --query "properties.configuration.ingress.fqdn" -o tsv)
-
-echo "    Frontend URL: https://$FRONTEND_URL"
-
-# ── 14. Update orchestrator CORS with frontend URL ─────────────────────
-echo ">>> Updating orchestrator CORS..."
-az containerapp update \
-    --name "$APP_NAME" \
-    --resource-group "$RG" \
-    --set-env-vars "FRONTEND_URL=https://$FRONTEND_URL" \
-    -o none
-
-# CORS at the ingress level runs before Easy Auth, so preflight (OPTIONS)
-# passes through without a token.
-echo ">>> Enabling ingress CORS..."
-az containerapp ingress cors enable \
-    --name "$APP_NAME" --resource-group "$RG" \
-    --allowed-origins "https://$FRONTEND_URL" "http://localhost:3000" \
-    --allowed-methods "*" \
-    --allowed-headers "Authorization" "Content-Type" \
-    --allow-credentials true \
-    -o none
-
-# ── 15. IP Restrictions ──────────────────────────────────────────────────
-if [ -n "$ALLOWED_IP" ]; then
-    echo ">>> Restricting ingress to $ALLOWED_IP..."
-    az containerapp ingress access-restriction set \
-        --name "$APP_NAME" --resource-group "$RG" \
-        --rule-name "allow-my-ip" \
-        --ip-address "$ALLOWED_IP" \
-        --action Allow \
-        -o none
-    az containerapp ingress access-restriction set \
-        --name "$FRONTEND_NAME" --resource-group "$RG" \
-        --rule-name "allow-my-ip" \
-        --ip-address "$ALLOWED_IP" \
-        --action Allow \
-        -o none
-    echo "    IP restriction set."
-else
-    echo ">>> Skipping IP restriction (ALLOWED_IP not set)."
-fi
-
-# ── 16. Summary ─────────────────────────────────────────────────────────
-echo ""
-echo "=== Deployment Complete ==="
-echo ""
-echo "Frontend URL:             https://$FRONTEND_URL"
-echo "Orchestrator URL:         https://$APP_URL"
-echo "Pool Management Endpoint: $POOL_ENDPOINT"
-echo "Managed Identity:         $IDENTITY_CLIENT_ID"
-if [ -n "$APPLICATIONINSIGHTS_CONNECTION_STRING" ]; then
-echo "Application Insights:     $APPINSIGHTS_NAME"
-echo "Log Analytics workspace:  $LOG_ANALYTICS_WORKSPACE_NAME"
-fi
-echo ""
-echo "AI Search (knowledge base):"
-echo "  Endpoint:               $SEARCH_ENDPOINT"
-echo "  KB Name:                $AZURE_SEARCH_KB_NAME"
-echo ""
-if [ -n "$ENTRA_TENANT_ID" ]; then
-echo "Entra ID (auth):"
-echo "  Tenant ID:              $ENTRA_TENANT_ID"
-echo "  API Client ID:          $ENTRA_API_CLIENT_ID"
-echo "  Frontend Client ID:     $ENTRA_FRONTEND_CLIENT_ID"
-echo "  Redirect URI:           $RESOLVED_REDIRECT_URI"
-else
-echo "Entra ID: not configured (pass ENTRA_TENANT_ID / ENTRA_API_CLIENT_ID / ENTRA_FRONTEND_CLIENT_ID to enable)"
-fi
-echo ""
-echo "Foundry tracing note: connect the Application Insights resource to your Foundry project"
-echo "from Foundry portal -> Observability/Tracing before expecting traces in Foundry."
-echo ""
-echo "Next step: run 'uv run python setup_knowledge_base.py' to create the knowledge base."
-echo ""
+az acr build -r "$ACR_NAME" -g "$RESOURCE_GROUP" -t "csa-workbench-api:$SHA" -f Dockerfile . --only-show-errors
+az acr build -r "$ACR_NAME" -g "$RESOURCE_GROUP" -t "csa-workbench-runtime:$SHA" -f session-container/Dockerfile . --only-show-errors
+az acr build -r "$ACR_NAME" -g "$RESOURCE_GROUP" -t "csa-workbench-frontend:$SHA" -f frontend/Dockerfile frontend --build-arg "NEXT_PUBLIC_API_URL=$API_URL" --build-arg "NEXT_PUBLIC_IDENTITY_MODE=$IDENTITY_MODE" --build-arg "NEXT_PUBLIC_ENTRA_TENANT_ID=$TENANT_ID" --build-arg "NEXT_PUBLIC_ENTRA_CLIENT_ID=$WEB_CLIENT_ID" --build-arg "NEXT_PUBLIC_ENTRA_API_CLIENT_ID=$API_CLIENT_ID" --build-arg "NEXT_PUBLIC_ENTRA_API_SCOPES=api://$API_CLIENT_ID/access_as_user" --build-arg "NEXT_PUBLIC_ENTRA_REDIRECT_URI=$FRONTEND_URL" --only-show-errors
+APPS=(az deployment group create -g "$RESOURCE_GROUP" --name "${BASE_NAME}-apps-${SHA:0:12}" --template-file infra/apps.bicep
+  --parameters environmentName="$ENVIRONMENT_NAME" acrServer="$ACR_SERVER" imageTag="$SHA" frontendAppName="$FRONTEND_APP_NAME" apiAppName="$API_APP_NAME" runtimeAppName="$RUNTIME_APP_NAME"
+  frontendIdentityId="$FRONTEND_IDENTITY_ID" apiIdentityId="$API_IDENTITY_ID" runtimeIdentityId="$RUNTIME_IDENTITY_ID" tenantId="$TENANT_ID" apiClientId="$API_CLIENT_ID" runtimeClientId="$RUNTIME_CLIENT_ID" frontendUrl="$FRONTEND_URL" runtimeFqdn="$RUNTIME_FQDN" cosmosAccountName="$COSMOS_ACCOUNT_NAME" storageAccountName="$STORAGE_ACCOUNT_NAME" databaseName="$DATABASE_NAME" azureOpenAiEndpoint="${AOAI_ENDPOINT%/}/openai/v1/" azureOpenAiDeployment="$MODEL_DEPLOYMENT_NAME" identityMode="$IDENTITY_MODE" demoPassword="$DEMO_PASSWORD")
+deployment_what_if "${APPS[@]}"
+"${APPS[@]}" --only-show-errors >/dev/null
+verify_inventory
+echo "Deployed isolated instance $INSTANCE_SLUG with immutable images tagged $SHA"

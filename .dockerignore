@@ -2,7 +2,6 @@
 .git/
 .env
 frontend/
-session-container/
 workspace/
 infra/
 __pycache__/

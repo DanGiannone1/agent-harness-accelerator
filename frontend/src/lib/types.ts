@@ -5,16 +5,37 @@ export type AGUIEvent =
   | { type: "TEXT_MESSAGE_END"; message_id: string }
   | { type: "TOOL_CALL_START"; tool_call_id: string; tool_call_name: string; parent_message_id?: string }
   | { type: "TOOL_CALL_ARGS"; tool_call_id: string; delta: string }
-  | { type: "TOOL_CALL_RESULT"; tool_call_id: string; outcome: ToolOutcome; candidates?: string[] }
+  | { type: "TOOL_CALL_RESULT"; tool_call_id: string; result: ProductToolResult }
   | { type: "TOOL_CALL_END"; tool_call_id: string }
+  | { type: "NAVIGATION_RESOLVED"; runId: string; destination: Destination; requestedAtNavigationVersion: number }
   | { type: "RUN_FINISHED"; thread_id: string; run_id: string }
-  | { type: "RUN_ERROR"; message: string };
+  | { type: "RUN_ERROR"; message: string }
+  | { type: "REASONING_START" }
+  | { type: "REASONING_DELTA"; delta: string }
+  | { type: "REASONING_END" };
 
-export type ToolOutcome = "ok" | "noop" | "error";
+export type ProductToolStatus = "committed" | "resolved" | "succeeded" | "noop" | "needs_confirmation" | "ambiguous" | "invalid" | "not_found" | "forbidden" | "conflict" | "failed";
+
+export interface Destination {
+  id: "engagements" | "engagement_overview" | "engagement_tasks" | "engagement_artifacts";
+  path: string;
+  label?: string;
+  engagementId?: string;
+}
+
+export interface ProductToolResult {
+  status: ProductToolStatus;
+  code: string;
+  operation: string;
+  message?: string;
+  resource?: Record<string, unknown>;
+  destination?: Destination;
+}
 
 export type MessagePart =
   | { type: "text"; content: string }
-  | { type: "tool_call"; tool: string; toolCallId: string; status: "running" | "done"; args?: string; outcome?: ToolOutcome; candidates?: string[] };
+  | { type: "reasoning"; content: string }
+  | { type: "tool_call"; tool: string; toolCallId: string; status: "running" | "done"; args?: string; result?: ProductToolResult };
 
 export interface TurnMeta {
   steps: number;       // tool calls in the turn
@@ -46,8 +67,8 @@ export interface AppFile {
   has_markdown: boolean;
 }
 
-// ── Personal Assistant application state (rendered by the right-pane app) ───────────────────
-// Two record types: Tasks (a to-do board) and calendar Events.
+// ── CSA Workbench application state ─────────────────────────────────────────
+// Tasks are nested inside Engagements; there is no personal task surface.
 export type TaskStatus = "To do" | "In progress" | "Blocked" | "Done";
 export type TaskPriority = "Low" | "Medium" | "High";
 
@@ -68,45 +89,78 @@ export interface Task {
   createdAt?: string;
 }
 
-// Named CalendarEvent so it never clashes with the DOM `Event` type.
-export interface CalendarEvent {
-  id: string;
-  title: string;
-  date: string;           // YYYY-MM-DD
-  start?: string;         // 24h HH:MM
-  end?: string;           // 24h HH:MM
-  type?: string;          // Meeting | Reminder | Focus | …
-  notes?: string;
+export interface ContextBundle {
+  user: { id: string; displayName: string };
+  persona: { role?: string; tone?: string; outputPrefs?: string; language?: string };
+  conventions: { id: string; text: string }[];
+  engagementName: string | null;
+  workingContext: { activeEngagementId?: string; lastRoute?: string };
+  precedence: string[];
 }
 
-export interface Schedule {
-  id: string;
-  title: string;
-  prompt: string;
-  frequency: "daily" | "weekly";
-  time: string;             // 24h HH:MM, in `timezone`
-  timezone: string;         // IANA, e.g. America/New_York
-  daysOfWeek?: number[];    // weekly only; Mon=0 … Sun=6
-  enabled: boolean;
-  channel?: string;         // "email"
-  lastRunAt?: string | null;
-  lastStatus?: string | null;
-  nextRunAt?: string | null;
+export type EngagementRole = "owner" | "editor" | "viewer";
+
+export interface EngagementMember {
+  userId: string;
+  role: EngagementRole;
 }
 
-export interface LibraryDoc {
+export interface Convention {
   id: string;
-  filename: string;
-  title: string;
-  savedAt?: string;
-  source?: string;          // "reference" (seeded) | "upload" (promoted)
+  text: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface ActivityEntry {
+  ts: string;
+  userId: string;
+  action: string;
+  detail: string;
+}
+
+// The MVP delivery record is deliberately slim: a G/Y/R status that always carries
+// a reason. Stage, milestones, risks, and actions are parked.
+export type EngagementStatus = "green" | "yellow" | "red";
+
+// Artifact metadata (bytes live in the orchestrator's artifact store; open/download
+// always goes through the authed API, never a public URL).
+export interface Artifact {
+  id: string;
+  name: string;
+  size: number;
+  contentType: string;
+  uploadedBy: string;
+  uploadedAt: string;
+}
+
+export interface Engagement {
+  id: string;
+  name: string;
+  description: string;
+  customer: string;
+  status: EngagementStatus;
+  statusNote: string;
+  startDate: string;
+  targetDate: string;
+  members: EngagementMember[];
+  conventions: Convention[];
+  tasks: Task[];
+  library: Artifact[];
+  activity: ActivityEntry[];
+  createdAt: string;
+  createdBy: string;
+}
+
+export interface AppUserRecord {
+  id: string;
+  username: string;
+  displayName: string;
+  persona?: { role?: string; tone?: string; outputPrefs?: string; language?: string };
 }
 
 export interface AppState {
   currentRoute: string;
-  tasks: Task[];
-  events: CalendarEvent[];
-  routes: { path: string; title: string; keywords?: string[] }[];
-  schedules: Schedule[];
-  library: LibraryDoc[];
+  engagements: Engagement[];
+  user: AppUserRecord;
 }

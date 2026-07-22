@@ -18,9 +18,10 @@ import mimetypes
 import os
 import re
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 
-from ag_ui.core.events import RunErrorEvent
+from ag_ui.core.events import BaseEvent, RunErrorEvent
 from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -29,31 +30,63 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import appdb
 # Agent backend is selectable so the same session container can run either the
-# GitHub Copilot SDK agent (default) or the standalone LangGraph Deep Agents
-# backend. Both expose an identical AgentSession interface (see agent_deepagents).
-_AGENT_BACKEND = os.getenv("AGENT_BACKEND", "copilot").lower()
+# standalone LangGraph Deep Agents backend (the deployed primary harness) or
+# the GitHub Copilot SDK agent (local portability check). Both expose an
+# identical AgentSession interface (see agent_deepagents).
+_AGENT_BACKEND = os.getenv("AGENT_BACKEND", "deepagents").lower()
 if _AGENT_BACKEND == "deepagents":
-    from agent_deepagents import AgentSession, _sse_event
+    from agent_deepagents import AgentSession
+elif _AGENT_BACKEND == "copilot":
+    from agent import AgentSession
 else:
-    from agent import AgentSession, _sse_event
-from trace_logging import setup_trace_logging, trace_event
+    raise RuntimeError("AGENT_BACKEND must be 'deepagents' or 'copilot'")
 from tracing import setup_tracing
-from upload_policy import ALLOWED_UPLOAD_EXTENSIONS
+from workbench_core.trace_logging import setup_trace_logging, trace_event
+from workbench_core.request_limits import (
+    MAX_EDIT_CONTENT_BYTES,
+    MAX_EDIT_FILENAME_CHARS,
+    JsonRequestBodyLimitMiddleware,
+)
+from workbench_core.upload_policy import is_allowed_upload
+from workload_auth import WorkloadAuthenticator
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 logger.info("Agent backend: %s", _AGENT_BACKEND)
 setup_trace_logging()
 
+
+def _sse_event(event: BaseEvent) -> str:
+    """Format an AG-UI event as an SSE data line (same framing as the adapters)."""
+    return f"data: {event.model_dump_json(exclude_none=True)}\n\n"
+
 # In ACA, this is /workspace. In local dev, default to a directory relative to the project root.
 _default_ws = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "workspace"))
 WORKSPACE = os.getenv("WORKSPACE", _default_ws)
 UPLOAD_MANIFEST = ".uploaded_files.json"
 _SESSION_ID_RE = re.compile(r"^[0-9a-f]{16}$")
-app = FastAPI(title="Personal Assistant Session")
+workload_authenticator = WorkloadAuthenticator.from_env()
+
+
+@asynccontextmanager
+async def runtime_lifespan(app: FastAPI):
+    """Fail before serving an Entra runtime with incomplete trust configuration."""
+    workload_authenticator.config.validate()
+    yield
+
+
+app = FastAPI(title="CSA Workbench Session", lifespan=runtime_lifespan)
+app.add_middleware(JsonRequestBodyLimitMiddleware)
 setup_tracing(app)
+
+
+@app.middleware("http")
+async def enforce_workload_auth(request: Request, call_next):
+    rejection = await workload_authenticator.authenticate(request)
+    if rejection is not None:
+        return rejection
+    return await call_next(request)
 
 def _normalize_session_id(raw_session_id: str | None) -> str:
     if raw_session_id and _SESSION_ID_RE.fullmatch(raw_session_id):
@@ -79,8 +112,48 @@ def _get_identifier(request: Request) -> str:
     return _normalize_session_id(request.query_params.get("identifier"))
 
 
+_USER_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+_session_users: dict[str, str] = {}
+
+
+def _get_user(request: Request) -> str:
+    """Return the write-once actor binding for this session.
+
+    The forwarding header is only an assertion from the orchestrator. Once a
+    session exists it must match the first bound actor exactly; it never replaces
+    that actor and a restarted runtime fails closed for an unbound workspace.
+    """
+    if (workload_authenticator.config.is_entra
+            and not getattr(request.state, "workload_authenticated", False)):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    raw = (request.headers.get("X-User-Id") or "").strip().lower()
+    if raw:
+        if not _USER_ID_RE.fullmatch(raw):
+            raise HTTPException(status_code=400, detail="Invalid user identifier")
+    sid = request.query_params.get("identifier") or ""
+    known = _session_users.get(sid)
+    if not raw:
+        # Existing sessions must never inherit their stored owner when the
+        # orchestrator omitted its actor assertion.  Keep this neutral so a
+        # caller cannot distinguish a real session from an unknown one.
+        if known or _session_exists(sid):
+            raise HTTPException(status_code=404, detail="Session not found")
+        raise HTTPException(status_code=400, detail="Missing user identifier")
+    if known and raw and raw != known:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if known:
+        return known
+    if _session_exists(sid):
+        # A runtime restart loses the in-memory binding. An old workspace must
+        # never become claimable by the next forwarded actor.
+        raise HTTPException(status_code=404, detail="Session not found")
+    return raw
+
+
 def _workspace_for_request(request: Request) -> str:
-    return _session_workspace(_get_identifier(request))
+    session_id = _get_identifier(request)
+    _get_user(request)
+    return _session_workspace(session_id)
 
 
 def _session_lock(session_id: str) -> asyncio.Lock:
@@ -98,28 +171,34 @@ _session_locks: dict[str, asyncio.Lock] = {}
 _manifest_locks: dict[str, asyncio.Lock] = {}
 
 
-async def _get_or_create_session(token: str | None, session_id: str) -> AgentSession:
-    """Lazy-init the AgentSession for the given session identifier."""
+async def _get_or_create_session(token: str | None, session_id: str, user_id: str) -> AgentSession:
+    """Lazy-init the AgentSession for the given session identifier + user."""
     session = _sessions.get(session_id)
     workspace = _session_workspace(session_id)
     if session is None:
         os.makedirs(workspace, exist_ok=True)
-        session = AgentSession(workspace, token=token, session_id=session_id)
+        session = AgentSession(workspace, token=token, session_id=session_id, user_id=user_id)
         await session.__aenter__()
         _sessions[session_id] = session
         logger.info(
-            "AgentSession initialised (workspace=%s, raw_sdk_log=%s)",
+            "AgentSession initialised (workspace=%s, user=%s, raw_sdk_log=%s)",
             workspace,
+            user_id,
             session.raw_sdk_log_path,
         )
+    elif session.user_id != user_id:
+        # A binding mismatch is never a renewal signal. Keep the original
+        # session intact and reveal neither its owner nor its existence.
+        raise HTTPException(status_code=404, detail="Session not found")
     elif token and session.token != token:
         await _destroy_session_locked(session_id)
-        session = AgentSession(workspace, token=token, session_id=session_id)
+        session = AgentSession(workspace, token=token, session_id=session_id, user_id=user_id)
         await session.__aenter__()
         _sessions[session_id] = session
         logger.info(
-            "AgentSession re-initialised (workspace=%s, raw_sdk_log=%s)",
+            "AgentSession re-initialised (workspace=%s, user=%s, raw_sdk_log=%s)",
             workspace,
+            user_id,
             session.raw_sdk_log_path,
         )
     return session
@@ -157,39 +236,29 @@ async def _reset_session_state(session_id: str) -> None:
 # ── Request models ────────────────────────────────────────────────────────
 class ChatRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=50000)
+    navigation_version: int = Field(default=0, ge=0)
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────
 @app.post("/session", status_code=201)
 async def create_session(request: Request) -> dict:
     session_id = _get_identifier(request)
+    if _session_exists(session_id) or session_id in _session_users:
+        raise HTTPException(status_code=409, detail="Session already exists")
+    user_id = _get_user(request)
     workspace = Path(_session_workspace(session_id))
     workspace.mkdir(parents=True, exist_ok=True)
-    appdb.ensure_seeded()
+    _session_users[session_id] = user_id
     _ensure_documents_seeded(str(workspace))
-    trace_event("session", "session.created", session_id=session_id, workspace=str(workspace))
-    return {"session_id": session_id, "status": "active"}
-
-
-@app.get("/app/state")
-async def app_state(request: Request) -> dict:
-    """Return the full Personal Assistant application state for this session.
-
-    Source of truth is the workspace JSON the agent's tools mutate; seeds lazily
-    if missing (e.g. after a reset or orchestrator-probed restore). Returns the
-    new shape: {currentRoute, tasks[], events[], routes[]}.
-    """
-    session_id = _get_identifier(request)
-    _require_existing_session(session_id)
-    workspace = _session_workspace(session_id)
-    _ensure_documents_seeded(workspace)  # lazy-seed docs for restored/reset sessions
-    return appdb.load()
+    trace_event("session", "session.created", session_id=session_id, user=user_id, workspace=str(workspace))
+    return {"session_id": session_id, "status": "active", "user_id": user_id}
 
 
 @app.get("/session")
 async def get_session(request: Request) -> dict:
     session_id = _get_identifier(request)
     _require_existing_session(session_id)
+    _get_user(request)
     workspace = Path(_session_workspace(session_id))
     files = sorted(p.name for p in workspace.iterdir() if p.is_file()) if workspace.exists() else []
     return {
@@ -205,6 +274,7 @@ async def get_session(request: Request) -> dict:
 async def delete_session(request: Request) -> None:
     session_id = _get_identifier(request)
     _require_existing_session(session_id)
+    _get_user(request)
     await _reset_session_state(session_id)
     trace_event("session", "session.deleted", session_id=session_id)
 
@@ -214,6 +284,9 @@ async def chat_stream(req: ChatRequest, request: Request) -> StreamingResponse:
     """Run a full agent turn, streaming SSE events as they happen."""
     session_id = _get_identifier(request)
     _require_existing_session(session_id)
+    # Verify actor ownership before taking the process-local turn lock. A rejected
+    # caller must never be able to leave the owner's session artificially busy.
+    user_id = _get_user(request)
     lock = _session_lock(session_id)
 
     # Reject immediately if another turn is already in progress.
@@ -224,7 +297,7 @@ async def chat_stream(req: ChatRequest, request: Request) -> StreamingResponse:
     # the locked() check above and the generator starting to iterate.
     await lock.acquire()
 
-    # Token forwarded from the orchestrator via header (never in the body).
+    # Token forwarded from the orchestrator via a header (never in the body).
     token = request.headers.get("X-Cogservices-Token") or None
 
     try:
@@ -235,7 +308,7 @@ async def chat_stream(req: ChatRequest, request: Request) -> StreamingResponse:
     async def generate():
         try:
             try:
-                session = await _get_or_create_session(token=token, session_id=session_id)
+                session = await _get_or_create_session(token=token, session_id=session_id, user_id=user_id)
                 trace_event(
                     "session",
                     "agent.prompt_received",
@@ -245,7 +318,7 @@ async def chat_stream(req: ChatRequest, request: Request) -> StreamingResponse:
                     prompt_preview=req.prompt[:500],
                 )
                 async with asyncio.timeout(chat_timeout):
-                    async for event in session.send(req.prompt):
+                    async for event in session.send(req.prompt, req.navigation_version):
                         yield event
             except asyncio.TimeoutError:
                 logger.warning("Chat stream timed out after %ds", chat_timeout)
@@ -281,13 +354,8 @@ async def upload(file: UploadFile, request: Request) -> dict:
     if not safe_name:
         raise HTTPException(status_code=400, detail="Invalid filename")
 
-    # Extension allowlist
-    ext = os.path.splitext(safe_name)[1].lower()
-    if ext not in ALLOWED_UPLOAD_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"File type '{ext}' not allowed",
-        )
+    if not is_allowed_upload(safe_name):
+        raise HTTPException(status_code=415, detail="Markdown (.md) files only")
 
     os.makedirs(workspace, exist_ok=True)
     dest = os.path.join(workspace, safe_name)
@@ -318,7 +386,7 @@ async def upload(file: UploadFile, request: Request) -> dict:
         except Exception:
             # File is on disk — manifest failure is non-fatal; origin will default to "generated"
             logger.warning("Failed to update upload manifest for %s", safe_name, exc_info=True)
-    return {"path": real_dest, "filename": safe_name, "size": bytes_written}
+    return {"path": safe_name, "filename": safe_name, "size": bytes_written}
 
 
 @app.get("/files")
@@ -403,8 +471,8 @@ async def file_content(filename: str, request: Request) -> dict:
 
 
 class WriteContentBody(BaseModel):
-    filename: str
-    content: str
+    filename: str = Field(..., max_length=MAX_EDIT_FILENAME_CHARS)
+    content: str = Field(..., max_length=MAX_EDIT_CONTENT_BYTES)
 
 
 @app.put("/files/content")
@@ -430,7 +498,7 @@ async def write_file_content(body: WriteContentBody, request: Request) -> dict:
         raise HTTPException(status_code=404, detail="File not found")
     if target.suffix.lower() not in {".md", ".txt", ".csv"}:
         raise HTTPException(status_code=415, detail="Only text artifacts are editable")
-    if len(body.content.encode("utf-8")) > 2 * 1024 * 1024:
+    if len(body.content.encode("utf-8")) > MAX_EDIT_CONTENT_BYTES:
         raise HTTPException(status_code=413, detail="Content too large")
 
     target.write_text(body.content, encoding="utf-8")
@@ -446,6 +514,8 @@ async def reset(request: Request) -> dict:
     In local dev, the single shared container uses this to simulate isolation.
     """
     session_id = _get_identifier(request)
+    _require_existing_session(session_id)
+    _get_user(request)
     await _reset_session_state(session_id)
     Path(_session_workspace(session_id)).mkdir(parents=True, exist_ok=True)
     trace_event("session", "session.reset", session_id=session_id)
@@ -485,14 +555,13 @@ _SEED_DOCS_DIR = Path(__file__).parent / "seed_docs"
 def _ensure_documents_seeded(workspace: str) -> None:
     """Seed the workspace's provided source documents into a fresh workspace.
 
-    These are documents the user works *from* (a project brief, meeting notes, a 1:1
-    log, a short reference/SOP). They are registered in the upload manifest so they
-    read as provided documents (origin 'uploaded') in the host Documents view and are
-    retrievable by the agent for reading/summarizing — but NOT shown as generated
-    artifacts in the assistant canvas.
+    These are Markdown documents the user works *from* (a project brief, meeting
+    notes, a 1:1 log, a short reference/SOP). They are registered in the upload
+    manifest for agent reading and summarizing, but remain ephemeral session files,
+    not durable Engagement artifacts.
     """
     if not _SEED_DOCS_DIR.is_dir():
-        # Fail loud (packaging error): the documents capability depends on these.
+        # Fail loud (packaging error): the session workspace depends on these.
         logger.warning("Seed documents directory missing: %s", _SEED_DOCS_DIR)
         return
     ws = Path(workspace)

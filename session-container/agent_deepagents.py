@@ -1,4 +1,4 @@
-"""Standalone LangGraph **Deep Agents** backend for the Personal Assistant session container.
+"""Standalone LangGraph **Deep Agents** backend for the CSA Workbench session container.
 
 This is a drop-in alternative to `agent.AgentSession` (which wraps the GitHub
 Copilot SDK). It exposes the *identical* interface that `server.py` depends on —
@@ -8,35 +8,35 @@ generator that yields already-formatted **AG-UI SSE strings** — but runs the t
 on a LangChain/LangGraph "deep agent" (`deepagents.create_deep_agent`) against
 Azure OpenAI instead of the Copilot SDK.
 
-Design notes (see review/ findings doc for the full comparison):
-- **Standalone by choice.** This module shares only `appdb` (the system of record)
-  and the `ag_ui` event protocol with the Copilot path. The Personal Assistant tools and system
-  prompt are ported here as native LangChain tools so the two backends never
-  couple. The cost is duplicated tool logic; the benefit is a clean, independent
-  implementation that could run with the Copilot SDK uninstalled.
-- **"Don't over-plan" parity.** The deep-agent harness ships planning (`write_todos`),
-  a scratch filesystem (`ls`/`read_file`/`write_file`/…), subagents (`task`) and
-  shell (`execute`). Personal Assistant is deliberately a one-direct-tool-call app, so every
-  built-in tool is hidden from the model via `_ToolExclusionMiddleware`. The model
-  sees ONLY the 14 Personal Assistant tools — identical surface to the Copilot agent.
-- **Tool-name fidelity.** The frontend keys off exact tool *and* arg names
-  (`write_file`/`p.path`, `navigate`/`p.destination`, …). A user tool named
-  `write_file` shadows the built-in of the same name (verified: user `tools=` win
-  the name dedupe), so naming is preserved.
-- **Skills.** The four markdown skills are inlined into the system prompt for the
-  POC (deepagents has a native `SkillsMiddleware`, noted as the production path).
+Design notes:
+- **Standalone by choice.** This module shares only `appdb`/`navsvc`, the shared
+  `workbench_core` Engagement service, and the `ag_ui` event protocol with the
+  Copilot path. The product tools and system prompt are implemented here as
+  native LangChain tools so the two backends never couple; either can run with
+  the other's SDK uninstalled.
+- **MVP product tools.** The model sees the seven contract tools shared with the
+  Copilot backend: list/get/create/update/status/share engagements and navigate.
+  Their public names, arguments, authorization, and result envelopes remain the
+  customer-facing contract.
+- **One internal skill loader.** Deep Agents' native `read_file` is retained only
+  for progressive disclosure of the approved product skill. Its virtual backend
+  and deny-by-default permissions expose exactly one `SKILL.md`; loader events
+  stay out of the public AG-UI stream and are recorded only in raw eval evidence.
+  Planning, writes, shell, subagents, and every other built-in are excluded.
 """
 
-import asyncio
 import json as _json
 import logging as _logging
 import os
-import re as _re
+import sys
 import threading
-import time as _time
 import uuid
 from collections.abc import AsyncGenerator
 from pathlib import Path
+
+_REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPOSITORY_ROOT))
 
 from ag_ui.core.events import (
     BaseEvent,
@@ -50,6 +50,7 @@ from ag_ui.core.events import (
     ToolCallEndEvent,
     ToolCallStartEvent,
 )
+from azure.identity import DefaultAzureCredential as SyncDefaultAzureCredential
 from azure.identity.aio import DefaultAzureCredential
 from dotenv import load_dotenv
 from langchain_core.tools import tool
@@ -60,116 +61,74 @@ from deepagents import create_deep_agent
 from deepagents.middleware._tool_exclusion import _ToolExclusionMiddleware
 
 import appdb
+import navsvc
+from workbench_core import EngagementService, ProductToolResult, engagement_product_result
+from workbench_core.appdb_repository import AppdbEngagementRepository
+from workbench_core.trace_logging import trace_event
+from mvp_tool_schemas import (
+    CreateEngagementCommand, GetEngagementCommand, ListEngagementsCommand, NavigateCommand,
+    SetEngagementStatusCommand, ShareEngagementCommand, UpdateEngagementCommand,
+)
+from skill_runtime import (
+    INTERNAL_SKILL_TOOLS,
+    deepagents_skill_config,
+    skill_identity,
+    skill_name_for_read,
+)
 
 load_dotenv()
 
 _logger = _logging.getLogger("agent.deepagents")
-_trace_logger = _logging.getLogger("trace")
 
 
 def _trace(event: str, **data) -> None:
-    if not _trace_logger.handlers:
-        return
-    from datetime import datetime, timezone
-    record = {
-        "ts": datetime.now(timezone.utc).isoformat(),
-        "component": "session",
-        "event": event,
-        "data": data,
-    }
-    _trace_logger.info(_json.dumps(record, default=str))
+    trace_event("session", event, **data)
 
 
 # Built-in deep-agent tools hidden from the model so the agent behaves like the
 # Copilot one: direct single-tool actions, no planning / scratch-FS / subagents.
 # (FilesystemMiddleware itself is protected and cannot be removed, but stripping
-# its model-visible tools by name is enough — and `write_file` is intentionally
-# left out of this set so our own `write_file` keeps that name.)
+# every supplied model-visible tool by name leaves the approved product inventory.)
 _EXCLUDED_BUILTINS = frozenset(
-    {"write_todos", "task", "execute", "ls", "read_file", "edit_file", "glob", "grep"}
+    {"write_todos", "task", "execute", "ls", "write_file", "edit_file", "glob", "grep"}
 )
 
 
-# ───────────────────────── System prompt (ported + skills inlined) ──────────
+# ───────────────────────── System prompt (mirrors agent.py) ─────────────────
 
-_BASE_PROMPT = """\
-You are the assistant embedded in Personal Assistant — a simple personal-productivity app for managing
-**tasks**, a **calendar**, and **documents**. The app has these pages: Home (today's
-agenda — what's due, what's overdue, the next events), To-Do (tasks grouped into buckets,
-each with a status, priority, group, optional due date, and subtasks), Calendar (events —
-meetings, reminders, focus blocks — by day), and Documents (notes and drafts you read and
-write). You help by acting directly on the app through tools.
+SYSTEM_PROMPT = """\
+You are the CSA Workbench assistant for shared Engagements. For product operations, use only:
+`navigate`, `list_engagements`, `create_engagement`, `get_engagement`,
+`update_engagement`, `set_engagement_status`, and `share_engagement`.
+You may use the internal `read_file` loader only to load an available product skill when its
+description matches the user's request. It is not a product action and must not replace a typed
+product tool.
 
-You operate inside the user's own session. The tools you call read and mutate the
-*real* application state, and the user sees the result in the app next to this chat.
-Only claim you did something after the tool that does it has returned successfully —
-never say a record was created/updated/deleted or that you navigated unless the tool call succeeded.
+Navigation accepts only these destination IDs: `engagements`, `engagement_overview`,
+`engagement_tasks`, and `engagement_artifacts`. For an Engagement destination,
+first obtain its stable ID with `list_engagements`; never pass user wording as a destination.
 
-How you work:
-- Read the request, then take the single most direct action. Do not over-plan.
-- For "take me to / go to / open / show me <place>" requests, call `navigate` with the
-  user's destination words **verbatim**. Don't pre-resolve a vague phrase — pass it and
-  let `navigate` decide. If it returns AMBIGUOUS, list the candidates and ask which one.
-  If NOT_FOUND, say so and list the closest options. Never claim you navigated unless the
-  tool resolved a destination.
-- Tasks: use `list_tasks` to review (it returns a computed `overdue` flag and each task's
-  subtask progress), `create_task` to add one, `update_task` to change status/priority/
-  group/due date, `add_subtask` to add a subtask, and `delete_task` to remove one.
-- Events: use `list_events` to review the calendar, `create_event` to schedule one (a date
-  is required), `update_event` to move or change it, and `delete_event` to remove one.
-- For "what's overdue", use the `overdue` flag from `list_tasks` and the "[Today: …]"
-  context — never judge dates yourself.
-- To write or revise a document (a brief, notes, a summary), use `write_file` — it appears
-  in Documents and opens in the artifact canvas, where the user can edit it. To read an
-  existing document first, use `list_documents` then `read_workspace_file`.
-- For "what did I decide about X", "find … in my notes", "search the docs/library", or any
-  question that needs grounding across the document library, use `search_documents` — it
-  returns the most relevant passages with their source filenames. Answer **only** from the
-  returned passages and cite the source filename(s). If it returns NO_RESULTS, say nothing
-  matched; if it returns SEARCH_NOT_CONFIGURED or SEARCH_FAILED, tell the user document
-  search is unavailable — never make up an answer.
+Engagement membership and roles are enforced by tools. Use stable Engagement IDs for get,
+update, status, and share. Yellow and red status require a reason. State a change or navigation
+only after its typed result is committed or resolved. Be concise, professional, and do not invent
+facts that tools did not return.
 
-The user's current view may be provided as context (e.g. "[Current view: To-Do]"). Use it
-to resolve "here" / "this". The current date is provided as "[Today: …]".
-
-Style:
-- Be concise and friendly. One or two sentences is usually enough.
-- State concretely what you did ("Added the high-priority task" / "Moved the design review
-  to Thursday" / "Drafted the project brief").
-- Don't mention tools, routes, file paths, or IDs unless asked. Don't invent data the tools
-  didn't return.
-- Stay in your lane: you're this app's assistant. For clearly off-topic requests (general
-  trivia, unrelated coding), don't answer at length — briefly redirect ("I'm focused on your
-  Personal Assistant workspace — want me to look at your tasks, calendar, or a document?").
-
-## Playbooks (domain detail)
-
-### Tasks
-- Statuses are exactly: "To do", "In progress", "Blocked", "Done". A "Done" task is complete
-  and never overdue. Priorities are exactly: "Low", "Medium", "High". Map the user's phrasing
-  to these values.
-- For updates/deletes/subtask adds: if the tool returns AMBIGUOUS, list the candidates and
-  ask which task. If TASK_NOT_FOUND, say so — don't invent one.
-
-### Calendar
-- Dates are YYYY-MM-DD; times are 24-hour HH:MM. Resolve relative words ("today", "tomorrow",
-  "Thursday") against the "[Today: …]" context — never guess the current date.
-- If create_event returns DATE_REQUIRED, ask for the date. Tasks with due dates also appear on
-  the Calendar surface.
-
-### Documents
-- Discover → read → answer: `list_documents` first, then `read_workspace_file`, then answer
-  strictly from what you read. For "draft/write/summarize", `write_file` a markdown artifact
-  with a clear title and headings; ground any summary in the document you actually read.
-
-### Research (search)
-- Call `search_documents(query)` with the user's question; it returns passages each prefixed
-  `source: <filename>`. Answer ONLY from them and cite the source filename(s). Never fabricate
-  on NO_RESULTS / SEARCH_NOT_CONFIGURED / SEARCH_FAILED — say plainly that search is
-  unavailable or nothing matched.
+For questions about dates, deadlines, overdue work, or any detail of an Engagement, read the
+full record with `get_engagement` before answering; the `list_engagements` summary is an index
+and does not contain tasks, actions, milestones, or their due dates. When asked to read or show
+something, present what you found — not a confirmation that you found it. Navigate at most once
+per turn, and only when the user asked to go somewhere.
 """
 
-SYSTEM_PROMPT = _BASE_PROMPT
+def _user_prompt_line(user_id: str) -> str:
+    """One grounding line so the assistant knows WHO it is operating for. Fail-soft to
+    the bare id: a Cosmos hiccup here must not block session start."""
+    try:
+        user = appdb.get_user(user_id)
+    except Exception:
+        user = None
+    name = (user or {}).get("displayName") or user_id
+    return f"\n\nYou are assisting {name} (user id: {user_id}). All state you read and mutate is theirs."
 
 
 # ───────────────────────── SDK-independent helpers (ported) ─────────────────
@@ -211,416 +170,149 @@ def _args_to_str(args) -> str | None:
         return str(args)
 
 
-def _result_text(result) -> str:
-    """Extract a tool's returned text from a str / dict / ToolMessage-like object."""
-    if isinstance(result, str):
-        return result
-    if isinstance(result, dict):
-        for key in ("content", "text", "detailed_content"):
-            val = result.get(key)
-            if isinstance(val, str) and val:
-                return val
+def _model_visible_text(result) -> str:
+    """Capture exactly the content returned to the model for eval-only raw evidence."""
+    content = getattr(result, "content", None)
+    if content is None and isinstance(result, tuple) and result:
+        content = result[0]
+    if isinstance(content, str):
+        return content
+    if content is None:
         return ""
-    for attr in ("content", "text", "detailed_content"):
-        val = getattr(result, attr, None)
-        if isinstance(val, str) and val:
-            return val
-    return str(result or "")
-
-
-_NOOP_MARKERS = {"AMBIGUOUS", "NO_CHANGES", "NO_DOCUMENTS", "NO_RESULTS"}
-_ERROR_MARKERS = {"INVALID_PATH", "FILE_NOT_FOUND", "BINARY_FILE_UNSUPPORTED", "PATH_REQUIRED", "ENCODING_UNSUPPORTED", "TITLE_REQUIRED", "TEXT_REQUIRED", "DATE_REQUIRED", "SEARCH_NOT_CONFIGURED", "SEARCH_FAILED", "QUERY_REQUIRED"}
-
-
-def _tool_outcome(result, success) -> str:
-    """Classify a tool result as ok | noop | error from its leading status marker."""
-    text = _result_text(result).strip()
-    head = text.split(None, 1)[0].rstrip(":") if text else ""
-    if head in _NOOP_MARKERS:
-        return "noop"
-    if head in _ERROR_MARKERS or head.endswith("NOT_FOUND"):
-        return "error"
-    if success is False:
-        return "error"
-    if not text:
-        return "error"
-    return "ok"
-
-
-def _nav_candidates(result) -> list[str]:
-    text = _result_text(result)
-    marker = "destinations: " if "destinations: " in text else ("options: " if "options: " in text else None)
-    if not marker:
-        return []
-    tail = text.split(marker, 1)[1]
-    tail = tail.split(". ", 1)[0].rstrip(".")
-    parts = [p.strip() for p in tail.split(";") if p.strip()]
-    return [p for p in parts if p and not p.lower().startswith("ask ")][:6]
-
-
-def _path_within_workspace(workspace: Path, candidate: Path) -> bool:
     try:
-        candidate.relative_to(workspace)
-        return True
-    except ValueError:
-        return False
+        return _json.dumps(_jsonable(content), sort_keys=True)
+    except Exception:
+        return str(content)
 
 
-_SEARCH_INDEX_NAME = "flow-documents-index"
-_SEARCH_SEMANTIC_CONFIG = "flow-semantic"
-_SEARCH_API_VERSION = "2024-07-01"
-
-
-def _search_documents_query(query: str, top: int = 4) -> str:
-    import httpx
-
-    endpoint = os.getenv("AZURE_SEARCH_ENDPOINT")
-    key = os.getenv("AZURE_SEARCH_KEY")
-    if not endpoint or not key:
-        return (
-            "SEARCH_NOT_CONFIGURED: document search is unavailable because Azure AI Search "
-            "is not configured (missing AZURE_SEARCH_ENDPOINT / AZURE_SEARCH_KEY)."
-        )
-    url = endpoint.rstrip("/") + f"/indexes/{_SEARCH_INDEX_NAME}/docs/search"
-    body = {
-        "search": query,
-        "top": top,
-        "select": "filename,title,chunk",
-        "queryType": "semantic",
-        "semanticConfiguration": _SEARCH_SEMANTIC_CONFIG,
-    }
+def _artifact_result(result) -> ProductToolResult | None:
+    """Read LangChain's native artifact only; model-visible content is never parsed."""
+    artifact = getattr(result, "artifact", None)
+    if artifact is None and isinstance(result, tuple) and len(result) == 2:
+        artifact = result[1]
+    if not isinstance(artifact, dict) or not isinstance(artifact.get("product_result"), dict):
+        return None
     try:
-        resp = httpx.post(
-            url,
-            params={"api-version": _SEARCH_API_VERSION},
-            headers={"api-key": key, "Content-Type": "application/json"},
-            json=body,
-            timeout=20,
-        )
-    except httpx.HTTPError as exc:
-        return f"SEARCH_FAILED: could not reach Azure AI Search ({exc})."
-    if resp.status_code != 200:
-        return f"SEARCH_FAILED: Azure AI Search returned {resp.status_code}: {resp.text[:200]}"
-    results = resp.json().get("value", [])
-    if not results:
-        return f"NO_RESULTS: nothing in the document library matched '{query}'."
-    lines = [f"PASSAGES for '{query}' ({len(results)} from the document library):"]
-    for r in results:
-        snippet = " ".join((r.get("chunk") or "").split())
-        lines.append(f"- source: {r.get('filename')}\n  {snippet}")
-    return "\n".join(lines)
+        return ProductToolResult.from_dict(artifact["product_result"])
+    except (TypeError, ValueError):
+        return None
 
 
-def _normalize_workspace_text(text: str) -> str:
-    text = _re.sub(r"<!--\s*Page(?:Header|Footer|Break|Number)[^>]*-->", "", text, flags=_re.IGNORECASE)
-    text = _re.sub(r"!\[[^\]]*]\([^)]+\)", "", text)
-    text = _re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip() + ("\n" if text.strip() else "")
+def _safe_error_message(error: object) -> str:
+    """Map provider failures to fixed browser-safe messages."""
+    message = str(error).lower()
+    if "too many requests" in message or "429" in message or "rate limit" in message:
+        return "The AI service is temporarily rate-limited. Please wait 30–60 seconds and try again."
+    if any(marker in message for marker in ("content_filter", "content management policy", "responsible ai", "filtered")):
+        return "I can't act on that request — it was flagged by the safety filter. I won't take actions that try to override my guardrails or operate outside your workspace."
+    return "The assistant could not complete that request. Please retry."
 
 
-# ───────────────────────── Personal Assistant tools as LangChain tools ────────────────────
+# ───────────────────────── CSA Workbench tools as LangChain tools ─────────────────────────
 
-def _build_langchain_tools(working_dir: str) -> list:
+def _build_langchain_tools(working_dir: str, user_id: str) -> list:
+    engagement_service = EngagementService(AppdbEngagementRepository(appdb), appdb.find_user)
     """Port of agent._build_flow_tools as native LangChain tools (same names, args,
-    marker-string returns, and behavior). Closures over the session workspace."""
-    workspace_root = Path(working_dir).resolve()
+    marker-string returns, role gating, and ETag-safe writes). Closures over the
+    session workspace + user."""
 
-    def _load() -> dict:
-        return appdb.load()
+    def _engagements() -> list[dict]:
+        return engagement_service.list(user_id).record["engagements"]
 
-    def _save(data: dict) -> None:
-        appdb.save(data)
-
-    def _resolve_task_strict(data: dict, ref: str):
-        r = (ref or "").strip().lower()
-        exact = [t for t in data["tasks"] if t["id"].lower() == r or t["title"].lower() == r]
-        matches = exact if exact else [t for t in data["tasks"] if r in t["title"].lower()]
-        if not matches:
-            return None, f"TASK_NOT_FOUND: '{ref}'."
-        if len(matches) > 1:
-            opts = "; ".join(f"[{t['id']}] {t['title']}" for t in matches)
-            return None, f"AMBIGUOUS task '{ref}': {opts}. Ask which one."
-        return matches[0], None
-
-    def _resolve_event_strict(data: dict, ref: str):
-        r = (ref or "").strip().lower()
-        exact = [e for e in data["events"] if e["id"].lower() == r or e["title"].lower() == r]
-        matches = exact if exact else [e for e in data["events"] if r in e["title"].lower()]
-        if not matches:
-            return None, f"EVENT_NOT_FOUND: '{ref}'."
-        if len(matches) > 1:
-            opts = "; ".join(f"[{e['id']}] {e['title']}" for e in matches)
-            return None, f"AMBIGUOUS event '{ref}': {opts}. Ask which one."
-        return matches[0], None
-
-    @tool("navigate", description="Navigate the Personal Assistant app to a page, a task, or a calendar event.")
-    def navigate(destination: str) -> str:
-        data = _load()
-        result = appdb.resolve_destination(data, destination)
-        if result["status"] == "resolved":
-            data["currentRoute"] = result["path"]
-            _save(data)
-            return f"NAVIGATED to {result['title']} ({result['path']})"
-        if result["status"] == "ambiguous":
-            opts = "; ".join(c["title"] for c in result["candidates"])
-            return f"AMBIGUOUS: '{destination}' matches multiple destinations: {opts}. Ask the user which one."
-        opts = "; ".join(c["title"] for c in result["candidates"])
-        return f"NOT_FOUND: no destination matched '{destination}'. Closest options: {opts}."
-
-    @tool("list_tasks", description="List the tasks with their status, priority, group, due date, a computed overdue flag, and subtask progress.")
-    def list_tasks() -> str:
-        data = _load()
-        tasks = data["tasks"]
-        if not tasks:
-            return "No tasks yet."
-        from datetime import datetime, timezone
-        today = datetime.now(timezone.utc).date().isoformat()
-        n_over = sum(1 for t in tasks if appdb.is_overdue(t, today))
-        lines = [f"{len(tasks)} task(s) | today={today} | overdue={n_over}:"]
-        for t in tasks:
-            subs = t.get("subtasks") or []
-            done = sum(1 for s in subs if s.get("done"))
-            lines.append(
-                f"- [{t['id']}] {t['title']} | status={t['status']} | priority={t.get('priority') or 'Medium'} | "
-                f"group={t.get('group') or 'General'} | due={t.get('dueDate') or 'n/a'} | "
-                f"overdue={'yes' if appdb.is_overdue(t, today) else 'no'} | subtasks={done}/{len(subs)}"
-            )
+    def _engagement_detail_text(record: dict) -> str:
+        """Model-visible detail for one Engagement: the facts a user would ask about.
+        The typed ProductToolResult stays the control-plane truth; this is the data."""
+        lines = [
+            f"Engagement [{record['id']}] {record.get('name', '')}",
+            f"customer={record.get('customer') or 'n/a'} | status={record.get('status', 'green')}"
+            + (f" ({record['statusNote']})" if record.get("statusNote") else "")
+            + f" | start={record.get('startDate') or 'n/a'} | target={record.get('targetDate') or 'n/a'}",
+            "members: " + (", ".join(f"{m.get('userId')}({m.get('role')})" for m in record.get("members") or []) or "none"),
+        ]
+        if record.get("description"):
+            lines.append(f"description: {record['description']}")
+        for label, key, fields in (
+            ("tasks", "tasks", ("title", "status", "priority", "dueDate")),
+            ("actions", "actions", ("title", "status", "owner", "dueDate")),
+            ("milestones", "milestones", ("title", "status", "dueDate")),
+            ("risks", "risks", ("title", "severity", "status")),
+        ):
+            items = record.get(key) or []
+            if items:
+                lines.append(f"{label}:")
+                for item in items:
+                    parts = [str(item.get(field)) for field in fields if item.get(field)]
+                    lines.append(f"- [{item.get('id')}] " + " | ".join(parts))
+        artifacts = record.get("library") or []
+        lines.append(f"artifacts: {len(artifacts)}")
+        conventions = record.get("conventions") or []
+        if conventions:
+            lines.append("conventions: " + "; ".join(c.get("text", "") for c in conventions))
         return "\n".join(lines)
 
-    @tool("create_task", description="Create a task in the to-do list.")
-    def create_task(title: str, status: str = "", priority: str = "", group: str = "", due_date: str = "") -> str:
-        if not title.strip():
-            return "TITLE_REQUIRED: a task needs a title."
-        data = _load()
-        task = {
-            "id": appdb.new_id("t", data["tasks"]),
-            "title": title.strip(),
-            "status": status.strip() or "To do",
-            "priority": priority.strip() or "Medium",
-            "group": group.strip() or "General",
-            "dueDate": due_date.strip(),
-            "subtasks": [],
-            "notes": "",
-            "createdAt": appdb._now_iso(),
-        }
-        data["tasks"].append(task)
-        data["currentRoute"] = appdb.task_route(task["id"])
-        _save(data)
-        return (
-            f"CREATED task [{task['id']}] '{task['title']}', status {task['status']}, "
-            f"priority {task['priority']}, group {task['group']}, due {task['dueDate'] or 'n/a'}."
-        )
+    def _tool_result(result: ProductToolResult, text: str) -> tuple[str, dict]:
+        return text, {"product_result": result.to_dict()}
 
-    @tool("update_task", description="Update a task's status, priority, group, or due date.")
-    def update_task(task: str, status: str = "", priority: str = "", group: str = "", due_date: str = "") -> str:
-        data = _load()
-        t, err = _resolve_task_strict(data, task)
-        if err:
-            return err
-        changed = []
-        if status.strip():
-            t["status"] = status.strip()
-            changed.append(f"status={t['status']}")
-        if priority.strip():
-            t["priority"] = priority.strip()
-            changed.append(f"priority={t['priority']}")
-        if group.strip():
-            t["group"] = group.strip()
-            changed.append(f"group={t['group']}")
-        if due_date.strip():
-            t["dueDate"] = due_date.strip()
-            changed.append(f"due={t['dueDate']}")
-        if not changed:
-            return "NO_CHANGES: specify a status, priority, group, or due_date to update."
-        data["currentRoute"] = appdb.task_route(t["id"])
-        _save(data)
-        return f"UPDATED task [{t['id']}] '{t['title']}': {', '.join(changed)}."
+    @tool("navigate", description="Navigate to an explicit CSA Workbench catalog destination.", args_schema=NavigateCommand, response_format="content_and_artifact")
+    def navigate(destination_id: str, engagement_id: str | None = None) -> tuple[str, dict]:
+        result = navsvc.destination_for(user_id, destination_id, engagement_id)
+        return _tool_result(result, result.message or "Navigation request processed.")
 
-    @tool("delete_task", description="Delete a task from the to-do list.")
-    def delete_task(task: str) -> str:
-        data = _load()
-        t, err = _resolve_task_strict(data, task)
-        if err:
-            return err
-        data["tasks"] = [x for x in data["tasks"] if x["id"] != t["id"]]
-        data["currentRoute"] = "/todo"
-        _save(data)
-        return f"DELETED task [{t['id']}] '{t['title']}'."
-
-    @tool("add_subtask", description="Add a subtask to a task.")
-    def add_subtask(task: str, text: str) -> str:
-        text = (text or "").strip()
-        if not text:
-            return "TEXT_REQUIRED: provide the subtask text."
-        data = _load()
-        t, err = _resolve_task_strict(data, task)
-        if err:
-            return err
-        t.setdefault("subtasks", []).append({"text": text, "done": False})
-        data["currentRoute"] = appdb.task_route(t["id"])
-        _save(data)
-        return f"ADDED subtask to '{t['title']}': {text}."
-
-    @tool("list_events", description="List the calendar events with their date, time, and type.")
-    def list_events() -> str:
-        data = _load()
-        events = data["events"]
-        if not events:
-            return "No events yet."
-        from datetime import datetime, timezone
-        today = datetime.now(timezone.utc).date().isoformat()
-        ordered = sorted(events, key=lambda e: (e.get("date") or "", e.get("start") or ""))
-        lines = [f"{len(events)} event(s) | today={today}:"]
-        for e in ordered:
-            when = e.get("start") or "all-day"
-            if e.get("start") and e.get("end"):
-                when = f"{e['start']}-{e['end']}"
+    @tool("list_engagements", description="List the shared engagements the user belongs to, including stable IDs.", args_schema=ListEngagementsCommand, response_format="content_and_artifact")
+    def list_engagements() -> tuple[str, dict]:
+        engs = _engagements()
+        if not engs:
+            return _tool_result(ProductToolResult("succeeded", "engagement.listed", "list"), "No engagements yet.")
+        lines = [f"{len(engs)} engagement(s):"]
+        for p in engs:
+            role = appdb.member_role(p, user_id)
+            open_tasks = sum(1 for t in p.get("tasks") or [] if t.get("status") != "Done")
+            why = f" ({p['statusNote']})" if p.get("statusNote") else ""
             lines.append(
-                f"- [{e['id']}] {e['title']} | date={e.get('date') or 'n/a'} | time={when} | type={e.get('type') or 'Meeting'}"
+                f"- [{p['id']}] {p['name']} | your role: {role} | customer={p.get('customer') or 'n/a'} | "
+                f"status={p.get('status')}{why} | open tasks={open_tasks} | "
+                f"target={p.get('targetDate') or 'n/a'} | docs: {len(p.get('library') or [])}"
             )
-        return "\n".join(lines)
+        return _tool_result(ProductToolResult("succeeded", "engagement.listed", "list"), "\n".join(lines))
 
-    @tool("create_event", description="Create a calendar event (a meeting, reminder, or focus block). A date is required.")
-    def create_event(title: str, date: str, start: str = "", end: str = "", type: str = "") -> str:
-        if not title.strip():
-            return "TITLE_REQUIRED: an event needs a title."
-        if not date.strip():
-            return "DATE_REQUIRED: an event needs a date (YYYY-MM-DD)."
-        data = _load()
-        event = {
-            "id": appdb.new_id("e", data["events"]),
-            "title": title.strip(),
-            "date": date.strip(),
-            "start": start.strip(),
-            "end": end.strip(),
-            "type": type.strip() or "Meeting",
-            "notes": "",
-        }
-        data["events"].append(event)
-        data["currentRoute"] = appdb.event_route(event["id"])
-        _save(data)
-        when = event["start"] or "all-day"
-        if event["start"] and event["end"]:
-            when = f"{event['start']}-{event['end']}"
-        return f"CREATED event [{event['id']}] '{event['title']}' ({event['type']}) on {event['date']} at {when}."
+    @tool("create_engagement", description="Create a new shared engagement.", args_schema=CreateEngagementCommand, response_format="content_and_artifact")
+    def create_engagement(name: str, description: str = "", customer: str = "", target_date: str = "") -> tuple[str, dict]:
+        outcome = engagement_service.create(user_id, {"name": name, "description": description,
+                                                       "customer": customer, "targetDate": target_date})
+        result = engagement_product_result(outcome)
+        return _tool_result(result, "Engagement creation processed." if outcome.record else result.message)
 
-    @tool("update_event", description="Update or move a calendar event's title, date, time, or type.")
-    def update_event(event: str, title: str = "", date: str = "", start: str = "", end: str = "", type: str = "") -> str:
-        data = _load()
-        e, err = _resolve_event_strict(data, event)
-        if err:
-            return err
-        changed = []
-        if title.strip():
-            e["title"] = title.strip()
-            changed.append(f"title={e['title']}")
-        if date.strip():
-            e["date"] = date.strip()
-            changed.append(f"date={e['date']}")
-        if start.strip():
-            e["start"] = start.strip()
-            changed.append(f"start={e['start']}")
-        if end.strip():
-            e["end"] = end.strip()
-            changed.append(f"end={e['end']}")
-        if type.strip():
-            e["type"] = type.strip()
-            changed.append(f"type={e['type']}")
-        if not changed:
-            return "NO_CHANGES: specify a title, date, start, end, or type to update."
-        data["currentRoute"] = appdb.event_route(e["id"])
-        _save(data)
-        return f"UPDATED event [{e['id']}] '{e['title']}': {', '.join(changed)}."
+    @tool("get_engagement", description="Read one visible engagement by stable ID.", args_schema=GetEngagementCommand, response_format="content_and_artifact")
+    def get_engagement(engagement_id: str) -> tuple[str, dict]:
+        outcome = engagement_service.get(user_id, engagement_id)
+        result = engagement_product_result(outcome)
+        return _tool_result(result, _engagement_detail_text(outcome.record) if outcome.record else result.message)
 
-    @tool("delete_event", description="Delete a calendar event.")
-    def delete_event(event: str) -> str:
-        data = _load()
-        e, err = _resolve_event_strict(data, event)
-        if err:
-            return err
-        data["events"] = [x for x in data["events"] if x["id"] != e["id"]]
-        data["currentRoute"] = "/calendar"
-        _save(data)
-        return f"DELETED event [{e['id']}] '{e['title']}'."
+    @tool("update_engagement", description="Update an engagement by stable ID.", args_schema=UpdateEngagementCommand, response_format="content_and_artifact")
+    def update_engagement(engagement_id: str, name: str | None = None, description: str | None = None, customer: str | None = None,
+                          start_date: str | None = None, target_date: str | None = None) -> tuple[str, dict]:
+        values = {key: value for key, value in (("name", name), ("description", description),
+                  ("customer", customer), ("startDate", start_date), ("targetDate", target_date)) if value is not None}
+        outcome = engagement_service.update(user_id, engagement_id, values)
+        result = engagement_product_result(outcome)
+        return _tool_result(result, "Engagement update processed." if outcome.status == "committed" else result.message)
 
-    @tool("list_documents", description="List the documents available in the workspace (provided source documents and generated artifacts) with a one-line descriptor. Use to discover what you can read before answering document questions.")
-    def list_documents() -> str:
-        docs = []
-        for p in sorted(workspace_root.iterdir()):
-            if not p.is_file() or p.name.startswith("."):
-                continue
-            descriptor = ""
-            try:
-                with p.open(encoding="utf-8") as fh:
-                    for line in fh:
-                        s = line.strip().lstrip("#").strip()
-                        if s:
-                            descriptor = s[:100]
-                            break
-            except (UnicodeDecodeError, OSError):
-                descriptor = "(non-text file)"
-            docs.append(f"- {p.name} — {descriptor}" if descriptor else f"- {p.name}")
-        if not docs:
-            return "NO_DOCUMENTS: the workspace has no documents yet."
-        return "Documents in the workspace:\n" + "\n".join(docs)
+    @tool("set_engagement_status", description="Set an engagement status by stable ID.", args_schema=SetEngagementStatusCommand, response_format="content_and_artifact")
+    def set_engagement_status(engagement_id: str, status: str, note: str = "") -> tuple[str, dict]:
+        outcome = engagement_service.update(user_id, engagement_id, {"status": status, "statusNote": note})
+        result = engagement_product_result(outcome)
+        return _tool_result(result, "Engagement status processed." if outcome.status == "committed" else result.message)
 
-    @tool("read_workspace_file", description="Read a complete UTF-8 text or markdown file (e.g. an uploaded document) from the workspace.")
-    def read_workspace_file(path: str = "") -> str:
-        raw_path = (path or "").strip()
-        if raw_path:
-            candidate = Path(raw_path)
-            resolved = (candidate if candidate.is_absolute() else workspace_root / candidate).resolve()
-        else:
-            visible = [
-                p.resolve() for p in sorted(workspace_root.iterdir())
-                if p.is_file() and not p.name.startswith(".")
-            ]
-            if len(visible) != 1:
-                return f"PATH_REQUIRED: workspace has {len(visible)} files: {[p.name for p in visible]}"
-            resolved = visible[0]
-            raw_path = resolved.name
-        if not _path_within_workspace(workspace_root, resolved):
-            return "INVALID_PATH: must stay within the workspace"
-        if not resolved.exists() or not resolved.is_file():
-            return f"FILE_NOT_FOUND: {raw_path}"
-        raw_bytes = resolved.read_bytes()
-        if b"\x00" in raw_bytes:
-            return f"BINARY_FILE_UNSUPPORTED: {raw_path}"
-        try:
-            decoded = raw_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            return f"ENCODING_UNSUPPORTED: {raw_path} is not valid UTF-8 text."
-        text = _normalize_workspace_text(decoded)
-        return f"PATH: {resolved.name}\n\n{text}"
-
-    @tool("write_file", description="Write a complete UTF-8 text or markdown artifact (e.g. a generated summary) to the workspace.")
-    def write_file(path: str, content: str) -> str:
-        raw_path = (path or "").strip()
-        if not raw_path:
-            return "PATH_REQUIRED"
-        candidate = Path(raw_path)
-        resolved = (candidate if candidate.is_absolute() else workspace_root / candidate).resolve()
-        if not _path_within_workspace(workspace_root, resolved):
-            return "INVALID_PATH: must stay within the workspace"
-        if resolved.name.startswith("."):
-            return "INVALID_PATH: hidden files are not valid output targets"
-        resolved.parent.mkdir(parents=True, exist_ok=True)
-        resolved.write_text(content, encoding="utf-8")
-        return f"WROTE {resolved.name} ({resolved.stat().st_size} bytes)."
-
-    @tool("search_documents", description="Semantic search over the indexed document library (meeting notes, briefs, references). Returns the top matching passages, each with its source filename. Use to answer 'what did I decide about X', 'find … in my notes', or 'search the docs'.")
-    def search_documents(query: str) -> str:
-        query = (query or "").strip()
-        if not query:
-            return "QUERY_REQUIRED: provide what to search for."
-        return _search_documents_query(query)
+    @tool("share_engagement", description="Share an engagement by stable ID.", args_schema=ShareEngagementCommand, response_format="content_and_artifact")
+    def share_engagement(engagement_id: str, user: str, role: str = "viewer") -> tuple[str, dict]:
+        outcome = engagement_service.share(user_id, engagement_id, user, role)
+        result = engagement_product_result(outcome)
+        return _tool_result(result, "Engagement sharing processed." if outcome.status == "committed" else result.message)
 
     return [
         navigate,
-        list_tasks, create_task, update_task, delete_task, add_subtask,
-        list_events, create_event, update_event, delete_event,
-        list_documents, read_workspace_file, write_file,
-        search_documents,
+        list_engagements, create_engagement, get_engagement, update_engagement, set_engagement_status,
+        share_engagement,
     ]
 
 
@@ -649,7 +341,9 @@ class AgentSession:
     session container's `server.py` consumes both identically.
     """
 
-    def __init__(self, working_dir: str, token: str | None = None, session_id: str = "default"):
+    def __init__(self, working_dir: str, token: str | None = None, session_id: str = "default",
+                 user_id: str = "dan"):
+        self._user_id = user_id
         self._working_dir = working_dir
         self._initial_token = token
         self._token = token
@@ -657,12 +351,15 @@ class AgentSession:
         self._agent = None
         self._checkpointer = None
         self._tool_names: set[str] = set()
+        self._internal_tool_names: set[str] = set(INTERNAL_SKILL_TOOLS)
         self._credential: DefaultAzureCredential | None = None
+        self._sync_credential: SyncDefaultAzureCredential | None = None
 
         self._thread_id: str = str(uuid.uuid4())
         self._run_id: str = ""
         self._turn_active: bool = False
         self._status: str = "idle"
+        self._navigation_version: int = 0
 
         self._raw_sdk_log_lock = threading.Lock()
         self._raw_sdk_log_path: str | None = None
@@ -680,6 +377,10 @@ class AgentSession:
     @property
     def status(self) -> str:
         return self._status
+
+    @property
+    def user_id(self) -> str:
+        return self._user_id
 
     @property
     def token(self) -> str | None:
@@ -700,38 +401,78 @@ class AgentSession:
             Path(self._raw_sdk_log_path).write_text("", encoding="utf-8")
 
         token = self._token or self._initial_token or os.getenv("AZURE_OPENAI_TOKEN")
-        if not token:
+        model_auth: dict = {}
+        if token:
+            # An explicitly forwarded or configured bearer token remains a static
+            # compatibility mode. The runtime may replace this session when a new
+            # inbound token arrives (see server._get_or_create_session).
+            self._token = token
+            model_auth["azure_ad_token"] = token
+        else:
+            # Do not pin a managed-identity token at session creation. LangChain
+            # constructs both synchronous and asynchronous Azure OpenAI clients,
+            # so each needs its matching refreshable provider.
             self._credential = DefaultAzureCredential()
-            tok = await self._credential.get_token("https://cognitiveservices.azure.com/.default")
-            token = tok.token
-        self._token = token
+            self._sync_credential = SyncDefaultAzureCredential()
+
+            def azure_ad_sync_token_provider() -> str:
+                credential = self._sync_credential
+                if credential is None:
+                    raise RuntimeError("Azure credential is unavailable")
+                access_token = credential.get_token(
+                    "https://cognitiveservices.azure.com/.default"
+                )
+                return access_token.token
+
+            async def azure_ad_async_token_provider() -> str:
+                credential = self._credential
+                if credential is None:
+                    raise RuntimeError("Azure credential is unavailable")
+                access_token = await credential.get_token(
+                    "https://cognitiveservices.azure.com/.default"
+                )
+                return access_token.token
+
+            model_auth["azure_ad_token_provider"] = azure_ad_sync_token_provider
+            model_auth["azure_ad_async_token_provider"] = azure_ad_async_token_provider
 
         # AZURE_ENDPOINT points at the Foundry/Cognitive-Services resource and may be
         # given as `…/openai` or `…/openai/v1/`. AzureChatOpenAI wants the bare resource
         # endpoint plus the deployment + api-version (the classic deployments path,
         # verified working against this resource); derive it defensively by stripping
-        # anything from `/openai` onward. The forwarded Cognitive-Services bearer token
-        # is passed as azure_ad_token (AAD auth — no key), mirroring the Copilot backend.
+        # anything from `/openai` onward. Explicit Cognitive-Services bearer tokens
+        # use azure_ad_token; managed identity uses LangChain's refreshable AAD providers.
         base_endpoint = os.environ["AZURE_ENDPOINT"].split("/openai")[0].rstrip("/")
         deployment = os.environ["AZURE_DEPLOYMENT"]
+        # gpt-5 reasoning models (non-chat) only honor reasoning_effort via the Responses
+        # API — chat/completions rejects it alongside tools — so route those there at a
+        # version that supports it, and leave plain chat models on completions untouched.
+        is_reasoning = deployment.startswith("gpt-5") and "chat" not in deployment
         api_version = os.getenv("AZURE_API_VERSION", "2024-10-21")
+        reasoning_kwargs: dict = {}
+        if is_reasoning:
+            api_version = os.getenv("REASONING_API_VERSION", "2025-04-01-preview")
+            reasoning_kwargs = {"use_responses_api": True, "reasoning_effort": os.getenv("REASONING_EFFORT", "low")}
         model = AzureChatOpenAI(
             azure_endpoint=base_endpoint,
             azure_deployment=deployment,
             api_version=api_version,
-            azure_ad_token=token,
             streaming=True,
+            **model_auth,
+            **reasoning_kwargs,
         )
 
-        tools = _build_langchain_tools(self._working_dir)
+        tools = _build_langchain_tools(self._working_dir, self._user_id)
         self._tool_names = {t.name for t in tools}
         self._checkpointer = InMemorySaver()
+        native_skill = deepagents_skill_config()
         self._agent = create_deep_agent(
             model=model,
             tools=tools,
-            system_prompt=SYSTEM_PROMPT,
+            system_prompt=SYSTEM_PROMPT + _user_prompt_line(self._user_id),
             middleware=[_ToolExclusionMiddleware(excluded=_EXCLUDED_BUILTINS)],
             checkpointer=self._checkpointer,
+            **native_skill,
         )
 
         _trace(
@@ -741,20 +482,31 @@ class AgentSession:
             model=deployment,
             backend="deepagents",
             available_tools=sorted(self._tool_names),
+            internal_skill_tools=sorted(self._internal_tool_names),
+            skills=[skill_identity()],
         )
-        self._write_raw_sdk_record({"kind": "session_initialized", "backend": "deepagents", "available_tools": sorted(self._tool_names)})
+        self._write_raw_sdk_record({
+            "kind": "session_initialized",
+            "backend": "deepagents",
+            "available_product_tools": sorted(self._tool_names),
+            "internal_skill_tools": sorted(self._internal_tool_names),
+            "skills": [skill_identity()],
+        })
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
         self._agent = None
+        if self._sync_credential:
+            self._sync_credential.close()
         if self._credential:
             await self._credential.close()
 
-    async def send(self, prompt: str) -> AsyncGenerator[str, None]:
+    async def send(self, prompt: str, navigation_version: int = 0) -> AsyncGenerator[str, None]:
         """Run a deep-agent turn; yield SSE-formatted AG-UI events until completion."""
         self._run_id = str(uuid.uuid4())
         self._status = "thinking"
         self._turn_active = True
+        self._navigation_version = navigation_version
 
         _trace("agent.turn_start", session_id=self._session_id, run_id=self._run_id)
         self._write_raw_sdk_record({"kind": "turn_start", "run_id": self._run_id, "prompt": prompt})
@@ -763,7 +515,7 @@ class AgentSession:
 
         message_started = False
         current_msg_id = ""
-        open_tool_calls: dict[str, str] = {}  # run_id -> tool name
+        open_tool_calls: dict[str, dict] = {}  # SDK run id -> tool evidence
         tools_called = 0
         config = {"configurable": {"thread_id": self._thread_id}}
         inp = {"messages": [{"role": "user", "content": prompt}]}
@@ -791,38 +543,89 @@ class AgentSession:
 
                 elif kind == "on_tool_start":
                     name = ev.get("name")
-                    if name not in self._tool_names:
-                        continue
+                    if name not in self._tool_names and name not in self._internal_tool_names:
+                        raise RuntimeError(f"Deep Agents exposed an unapproved tool: {name}")
                     call_id = ev.get("run_id") or str(uuid.uuid4())
-                    open_tool_calls[call_id] = name
+                    arguments = (ev.get("data") or {}).get("input")
+                    args_str = _args_to_str(arguments)
+                    selected_skill = skill_name_for_read(arguments) if name == "read_file" else None
+                    open_tool_calls[call_id] = {
+                        "name": name,
+                        "arguments": _jsonable(arguments),
+                        "args_str": args_str,
+                        "skill": selected_skill,
+                    }
                     self._status = f"tool:{name}"
+                    if name in self._internal_tool_names:
+                        self._write_raw_sdk_record({
+                            "kind": "internal_skill_tool_start",
+                            "run_id": self._run_id,
+                            "tool_call_id": call_id,
+                            "tool": name,
+                            "arguments": _jsonable(arguments),
+                            "recognized_skill": selected_skill,
+                        })
+                        continue
                     yield _sse_event(ToolCallStartEvent(
                         tool_call_id=call_id,
                         tool_call_name=name,
                         parent_message_id=current_msg_id or None,
                     ))
-                    args_str = _args_to_str((ev.get("data") or {}).get("input"))
                     if args_str:
                         yield _sse_event(ToolCallArgsEvent(tool_call_id=call_id, delta=args_str))
                     _trace("agent.tool_start", session_id=self._session_id, run_id=self._run_id, tool=name, call_id=call_id, args=args_str)
 
                 elif kind == "on_tool_end":
                     call_id = ev.get("run_id")
-                    name = open_tool_calls.pop(call_id, None)
-                    if name is None:
-                        continue
+                    entry = open_tool_calls.pop(call_id, None)
+                    if entry is None:
+                        raise RuntimeError("Deep Agents emitted an uncorrelated tool result")
+                    name = entry["name"]
                     self._status = "thinking"
-                    tools_called += 1
                     result = (ev.get("data") or {}).get("output")
-                    outcome = _tool_outcome(result, None)
-                    payload = {"type": "TOOL_CALL_RESULT", "tool_call_id": call_id, "outcome": outcome}
-                    if name == "navigate" and outcome != "ok":
-                        cands = _nav_candidates(result)
-                        if cands:
-                            payload["candidates"] = cands
+                    model_visible_output = _model_visible_text(result)
+                    if name in self._internal_tool_names:
+                        result_status = getattr(result, "status", None)
+                        recognized_skill = entry.get("skill")
+                        record_kind = "skill_invoked" if recognized_skill and result_status != "error" and model_visible_output else "skill_load_failed"
+                        record = {
+                            "kind": record_kind,
+                            "run_id": self._run_id,
+                            "tool_call_id": call_id,
+                            "tool": name,
+                            "arguments": entry.get("arguments"),
+                            "model_visible_output": model_visible_output,
+                        }
+                        if recognized_skill:
+                            record["skill"] = skill_identity()
+                        self._write_raw_sdk_record(record)
+                        _trace(
+                            "agent.skill_invoked" if record_kind == "skill_invoked" else "agent.skill_load_failed",
+                            session_id=self._session_id,
+                            run_id=self._run_id,
+                            skill=recognized_skill,
+                            call_id=call_id,
+                        )
+                        continue
+                    tools_called += 1
+                    product_result = _artifact_result(result)
+                    if product_result is None:
+                        product_result = ProductToolResult("failed", "tool.missing_native_result", name, "The tool did not return a structured result.")
+                    self._write_raw_sdk_record({
+                        "kind": "product_tool_execution",
+                        "run_id": self._run_id,
+                        "tool_call_id": call_id,
+                        "tool": name,
+                        "arguments": entry.get("arguments"),
+                        "model_visible_output": model_visible_output,
+                        "product_result": product_result.to_dict(),
+                    })
+                    payload = {"type": "TOOL_CALL_RESULT", "tool_call_id": call_id, "result": product_result.to_dict()}
                     yield f"data: {_json.dumps(payload)}\n\n"
+                    if product_result.status in {"resolved", "committed"} and product_result.destination:
+                        yield f"data: {_json.dumps({'type': 'NAVIGATION_RESOLVED', 'runId': self._run_id, 'destination': dict(product_result.destination), 'requestedAtNavigationVersion': self._navigation_version})}\n\n"
                     yield _sse_event(ToolCallEndEvent(tool_call_id=call_id))
-                    _trace("agent.tool_end", session_id=self._session_id, run_id=self._run_id, tool=name, call_id=call_id, outcome=outcome)
+                    _trace("agent.tool_end", session_id=self._session_id, run_id=self._run_id, tool=name, call_id=call_id, result=product_result.to_dict())
 
             if message_started:
                 yield _sse_event(TextMessageEndEvent(message_id=current_msg_id))
@@ -832,16 +635,10 @@ class AgentSession:
 
         except Exception as exc:
             self._status = "error"
-            msg = str(exc) or "Unknown error"
-            low = msg.lower()
-            if "too many requests" in low or "429" in msg or "rate limit" in low:
-                msg = "The AI service is temporarily rate-limited. Please wait 30–60 seconds and try again."
-            elif "content_filter" in low or "content management policy" in low or "responsible ai" in low or "filtered" in low:
-                msg = "I can't act on that request — it was flagged by the safety filter. I won't take actions that try to override my guardrails or operate outside your workspace."
+            msg = _safe_error_message(exc)
             self._write_raw_sdk_record({"kind": "turn_exception", "run_id": self._run_id, "error": repr(exc)})
             _trace("agent.error", session_id=self._session_id, run_id=self._run_id, message=msg)
             yield _sse_event(RunErrorEvent(message=msg))
-            yield _sse_event(RunFinishedEvent(thread_id=self._thread_id, run_id=self._run_id))
         finally:
             self._turn_active = False
             self._write_raw_sdk_record({"kind": "turn_finalized", "run_id": self._run_id, "status": self._status})

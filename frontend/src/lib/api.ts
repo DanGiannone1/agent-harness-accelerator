@@ -1,5 +1,7 @@
-import { buildAuthHeaders } from "./auth";
+import { notifyAuthExpired, withAppAuth } from "./appAuth";
+import { STARTUP_REQUEST_TIMEOUT_MS } from "./startupRequestPolicy";
 import type { AppState, FileInfo } from "./types";
+import { decodeAppState, decodeContextBundle, decodeEngagement, decodeEngagementList, decodeFileContent, decodeFilesPayload, decodeFileWrite, decodeSessionMetadata, decodeSessionUpload } from "./payload";
 
 const API_BASE =
   process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
@@ -11,8 +13,14 @@ export interface SessionMetadata {
 }
 
 async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
-  const headers = await buildAuthHeaders(init.headers);
-  return fetch(`${API_BASE}${path}`, { ...init, headers });
+  const headers = await withAppAuth(init.headers);
+  const res = await fetch(`${API_BASE}${path}`, { ...init, headers });
+  if (res.status === 401) {
+    // Token evicted (expiry / server restart): drop to the sign-in screen. Fail loud,
+    // never retry silently with no identity.
+    notifyAuthExpired();
+  }
+  return res;
 }
 
 export async function getAppState(sessionId: string): Promise<AppState> {
@@ -20,14 +28,16 @@ export async function getAppState(sessionId: string): Promise<AppState> {
     signal: AbortSignal.timeout(15_000),
   });
   if (!res.ok) throw new Error(`Failed to load app state: ${res.status}`);
-  return res.json();
+  return decodeAppState(await res.json());
 }
 
 export async function getSession(sessionId: string): Promise<SessionMetadata | null> {
-  const res = await apiFetch(`/sessions/${sessionId}`);
+  const res = await apiFetch(`/sessions/${sessionId}`, {
+    signal: AbortSignal.timeout(STARTUP_REQUEST_TIMEOUT_MS),
+  });
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`Session check failed: ${res.status}`);
-  return res.json();
+  return decodeSessionMetadata(await res.json());
 }
 
 export async function createSession(): Promise<SessionMetadata> {
@@ -35,9 +45,10 @@ export async function createSession(): Promise<SessionMetadata> {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({}),
+    signal: AbortSignal.timeout(STARTUP_REQUEST_TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`Failed to create session: ${res.status}`);
-  return res.json();
+  return decodeSessionMetadata(await res.json());
 }
 
 export async function uploadFile(
@@ -54,7 +65,7 @@ export async function uploadFile(
     const detail = await res.text();
     throw new Error(`Upload failed (${res.status}): ${detail}`);
   }
-  return res.json();
+  return decodeSessionUpload(await res.json());
 }
 
 export async function deleteSession(sessionId: string): Promise<void> {
@@ -74,7 +85,7 @@ export async function listFiles(
     signal: AbortSignal.timeout(15_000),
   });
   if (!res.ok) throw new Error(`Failed to list files: ${res.status}`);
-  return res.json();
+  return decodeFilesPayload(await res.json());
 }
 
 export interface FileContentResponse {
@@ -96,7 +107,7 @@ export async function getFileContent(
     const detail = await res.text();
     throw new Error(`Failed to load file content (${res.status}): ${detail}`);
   }
-  return res.json();
+  return decodeFileContent(await res.json());
 }
 
 export async function saveFileContent(
@@ -114,49 +125,69 @@ export async function saveFileContent(
     const detail = await res.text();
     throw new Error(`Failed to save (${res.status}): ${detail}`);
   }
-  return res.json();
+  return decodeFileWrite(await res.json());
 }
 
-// ── Library (persistent KB) ──────────────────────────────────────────────────
-export async function saveToLibrary(
-  sessionId: string,
-  filename: string,
-): Promise<{ filename: string; chunks: number; status: string }> {
-  const res = await apiFetch(`/sessions/${sessionId}/library`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ filename }),
-    signal: AbortSignal.timeout(60_000),
-  });
-  if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(`Failed to save to Library (${res.status}): ${detail}`);
-  }
-  return res.json();
-}
-
-export async function deleteFromLibrary(sessionId: string, filename: string): Promise<void> {
-  const res = await apiFetch(`/sessions/${sessionId}/library/${encodeURIComponent(filename)}`, {
-    method: "DELETE",
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (!res.ok && res.status !== 204) {
-    const detail = await res.text();
-    throw new Error(`Failed to remove from Library (${res.status}): ${detail}`);
-  }
-}
-
-export async function getLibraryContent(
-  sessionId: string,
-  filename: string,
-): Promise<FileContentResponse> {
-  const params = new URLSearchParams({ filename });
-  const res = await apiFetch(`/sessions/${sessionId}/library/content?${params.toString()}`, {
+async function jsonReq<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await apiFetch(path, {
+    method,
+    headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(30_000),
   });
   if (!res.ok) {
     const detail = await res.text();
-    throw new Error(`Failed to load Library document (${res.status}): ${detail}`);
+    throw new Error(`${method} ${path} failed (${res.status}): ${detail}`);
   }
-  return res.json();
+  return (res.status === 204 ? undefined : await res.json()) as T;
 }
+
+// ── Engagements (shared customer-delivery workspaces) ───────────────────────────
+export const listEngagements = () => jsonReq<unknown>("GET", "/engagements").then(decodeEngagementList);
+export const createEngagement = (body: { name: string; description?: string; customer?: string; targetDate?: string }) =>
+  jsonReq<unknown>("POST", "/engagements", body).then(decodeEngagement);
+export const getEngagement = (pid: string) => jsonReq<unknown>("GET", `/engagements/${pid}`).then(decodeEngagement);
+export const updateEngagement = (pid: string, body: Partial<{ name: string; description: string; customer: string; status: string; statusNote: string; startDate: string; targetDate: string }>) =>
+  jsonReq<unknown>("PATCH", `/engagements/${pid}`, body).then(decodeEngagement);
+export const addEngagementMember = (pid: string, userId: string, role: string) =>
+  jsonReq("POST", `/engagements/${pid}/members`, { userId, role });
+export const listUsers = () =>
+  jsonReq<{ id: string; username: string; displayName: string }[]>("GET", "/users");
+export const removeEngagementMember = (pid: string, userId: string) =>
+  jsonReq("DELETE", `/engagements/${pid}/members/${userId}`);
+export const addConvention = (pid: string, text: string) =>
+  jsonReq("POST", `/engagements/${pid}/conventions`, { text });
+export const removeConvention = (pid: string, cid: string) =>
+  jsonReq("DELETE", `/engagements/${pid}/conventions/${cid}`);
+
+export const createEngagementTask = (pid: string, body: { title: string; status?: string; priority?: string; group?: string; dueDate?: string }) =>
+  jsonReq("POST", `/engagements/${pid}/tasks`, body);
+export const updateEngagementTask = (pid: string, tid: string, body: Partial<{ title: string; status: string; priority: string; group: string; dueDate: string }>) =>
+  jsonReq("PATCH", `/engagements/${pid}/tasks/${tid}`, body);
+export const deleteEngagementTask = (pid: string, tid: string) =>
+  jsonReq("DELETE", `/engagements/${pid}/tasks/${tid}`);
+
+// ── Engagement artifacts (bytes stream through the authenticated API) ─────────
+export async function uploadEngagementArtifact(pid: string, file: File): Promise<void> {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await apiFetch(`/engagements/${pid}/artifacts`, { method: "POST", body: form });
+  if (!res.ok) {
+    const detail = await res.json().then((d) => d?.detail).catch(() => null);
+    throw new Error(detail || `Upload failed (${res.status})`);
+  }
+}
+export async function downloadEngagementArtifact(pid: string, aid: string): Promise<Blob> {
+  const res = await apiFetch(`/engagements/${pid}/artifacts/${aid}`);
+  if (!res.ok) throw new Error(`Download failed (${res.status})`);
+  return res.blob();
+}
+export const deleteEngagementArtifact = (pid: string, aid: string) =>
+  jsonReq("DELETE", `/engagements/${pid}/artifacts/${aid}`);
+
+// ── Navigation context ───────────────────────────────────────────────────────
+// ── Settings + context bundle ────────────────────────────────────────────────
+export const putPersona = (p: { role: string; tone: string; outputPrefs: string; language: string }) =>
+  jsonReq("PUT", "/settings/persona", p);
+export const getContextBundle = (view: string) =>
+  jsonReq<unknown>("GET", `/context-bundle?view=${encodeURIComponent(view)}`).then(decodeContextBundle);

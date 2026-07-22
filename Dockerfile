@@ -13,6 +13,9 @@ RUN uv sync --frozen --no-dev --no-install-project
 
 # Copy application code
 COPY *.py ./
+COPY workbench_core/ ./workbench_core/
+COPY session-container/appdb.py ./session-container/
+COPY session-container/seed_docs/ ./session-container/seed_docs/
 
 ENV PATH="/app/.venv/bin:$PATH"
 

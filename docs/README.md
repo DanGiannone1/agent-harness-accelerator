@@ -1,21 +1,18 @@
-# Personal Assistant Documentation
+# Documentation index
 
-Start with the [top-level README](../README.md) for the overview and quick start. These docs go
-deeper:
+> **Authority:** Routing only. Repository governance in [governance](governance/README.md) remains the governing lifecycle authority.
 
-- **[use-cases.md](use-cases.md)** — the core use cases with concrete, runnable examples (manual +
-  assistant path for each capability). Start here to see what it does.
-- **[spec.md](spec.md)** — the product: capabilities, surfaces, data model, agent tools, skills, theme.
-- **[architecture.md](architecture.md)** — the system: tiers, the AG-UI/SSE event flow, session
-  lifecycle, state & storage, auth forwarding, the scheduler.
-- **[harnesses.md](harnesses.md)** — the two interchangeable agent harnesses (Copilot SDK and Deep
-  Agents), the `AgentSession` seam they share, and the reusable MCP-tools/skills direction.
-- **[retrieval.md](retrieval.md)** — the two-tier document model (session files + indexed Library),
-  RAG via Azure AI Search, and the upload/conversion pipeline.
-- **[development.md](development.md)** — local setup, configuration, running, switching harnesses,
-  and the testing discipline.
-- **[deployment.md](deployment.md)** — Azure Container Apps deployment, RBAC, and the deploy-time
-  gotchas.
+Start at the [root README](../README.md), the sole colleague-facing front door.
 
-For the Deep Agents harness build-out and its A/B comparison against the Copilot SDK, see
-[`review/2026-06-24-deepagents-poc/FINDINGS.md`](../review/2026-06-24-deepagents-poc/FINDINGS.md).
+| Document | Authority and purpose |
+|---|---|
+| [design.md](design.md) | High-level MVP product and system design |
+| [requirements.md](requirements.md) | Release and acceptance intent |
+| [capabilities/](capabilities/) | Focused current-boundary notes; subordinate to design and requirements |
+| [development.md](development.md) | Local run and deterministic verification runbook |
+| [deployment.md](deployment.md) | Human-owned Azure plan/apply runbook |
+| [evals-reference-architecture.md](evals-reference-architecture.md) | Canonical customer-demo and evidence architecture |
+| [coding-agent-setup.md](coding-agent-setup.md) | CLI coding-agent collaboration guardrails |
+| [governance/](governance/) | Governing SDLC, engineering, testing, and agent-design rules |
+
+`architecture.md`, `spec.md`, `use-cases.md`, `projects-spec.md`, `mvp-requirements.md`, and `navigation-reference-architecture.md` are compatibility pointers only. `agent-evals-reference.md` is non-authoritative educational background.

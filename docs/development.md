@@ -1,121 +1,94 @@
-# Local Development
+# Local development runbook
 
-## Prerequisites
+> **Purpose:** Run the current checkout locally. This runbook is not evidence of a live Azure, Entra, browser, or model result.
 
-- **Python 3.12+** with [`uv`](https://docs.astral.sh/uv/)
-- **Node 20+** with `npm` (Next.js 16 requires Node ≥ 20.9)
-- **Azure CLI** signed in (`az login`) — app state lives in Cosmos DB (AAD-only) and the agent
-  calls Azure OpenAI; both authenticate via `DefaultAzureCredential` locally
-- **AAD data-plane roles on your signed-in principal** — `az login` alone is not enough. Without
-  these you'll boot but get `403 Forbidden` on the first request:
-  - **Cosmos DB Built-in Data Contributor** on the Cosmos account (required — app state)
-  - **Cognitive Services User** on the Azure OpenAI/Foundry resource (the agent)
-  - For optional RAG: today the Library uses the Search **admin key** (`AZURE_SEARCH_KEY`); a
-    managed-identity path is a known follow-up (see [deployment.md](deployment.md))
-  - Also ensure the Cosmos account's **network firewall allows your IP** (`publicNetworkAccess`
-    enabled, or your IP in the allow-list) — a blocked IP surfaces as the same `403`
-- A `.env` file at the repo root (`cp .env.example .env`)
+## Prerequisites and setup
 
-The repo is **two independent `uv` projects**: the root (orchestrator) and `session-container/`,
-each with its own `pyproject.toml` + `uv.lock`. Add orchestrator deps with `uv add` from the root;
-add agent deps with `uv add` from `session-container/`.
-
-## Setup
+Install Python 3.12+, `uv`, Node.js/npm, Azure CLI with Bicep support, an Azure OpenAI endpoint/deployment reachable by the developer, and a user-provided Cosmos emulator. The repository does not start or configure the external Cosmos emulator. Sign in with `az login` if the configured local model path relies on Azure CLI credentials.
 
 ```bash
-cp .env.example .env          # fill in Azure OpenAI + Cosmos (+ optional Search/ADLS) values
-az login                      # Cosmos + Azure OpenAI auth
-uv sync                       # root (orchestrator) deps
-cd session-container && uv sync && cd ..   # agent deps
-cd frontend && npm install && cd ..        # frontend deps
+cp .env.example .env
+uv sync
+(cd session-container && uv sync)
+(cd frontend && npm ci)
 ```
 
-## Run the stack
+Configure local demo identity, the Azure OpenAI endpoint/deployment, and Cosmos emulator values in `.env`. Never commit a real secret. Read the current `.env.example` and source for the exact variables.
+
+## Isolated local run
+
+`dev.py` runs a frontend, API, and session runtime. For an isolated stack, select a conservative run ID and three unused, distinct loopback ports. This illustrative configuration uses `demo1`, `18080`, `18000`, and `13000`:
 
 ```bash
-uv run dev.py                 # starts all three services
+export CSA_LOCAL_RUN_ID=demo1
+export CSA_RUNTIME_PORT=18080
+export CSA_API_PORT=18000
+export CSA_FRONTEND_PORT=13000
+export IDENTITY_MODE=demo
+export DEMO_PASSWORD='local-only-secret'
+export COSMOS_ENDPOINT='http://localhost:8081'
+export COSMOS_DATABASE='csa_workbench_demo1_local'
+export COSMOS_CONTAINER='appstate_demo1_local'
+uv run dev.py
 ```
 
-| Service | Port | Command (run by `dev.py`) |
-|---|---|---|
-| Frontend (Next.js) | 3000 | `npm run dev` |
-| Orchestrator (FastAPI) | 8000 | `uv run uvicorn app:app` |
-| Session container (FastAPI) | 8080 | `uv run uvicorn server:app` |
+For an isolated run, both Cosmos names must contain the run ID and either `demo` or `local`; the endpoint must be loopback. `dev.py` uses `.local-runs/demo1/` for the run workspace and logs, `.mvp-artifacts/demo1/` for local durable Engagement artifact bytes, and `frontend/.next-local-runs/demo1/` for the frontend build output. That separate frontend output lets the run coexist with another developer's normal Next dev server. The launcher stops only the processes it launched. Session files are ephemeral and session uploads accept Markdown (`.md`) only; they are not durable Engagement artifacts.
 
-Open <http://localhost:3000>.
+The launcher passes child environment variables only to its three child processes. Shell commands run afterward do not inherit those calculated values. Any parent-shell reset, live-eval, or browser command must explicitly export matching `CSA_LOCAL_RUN_ID`, `WORKSPACE=.local-runs/<id>/workspace`, and `ARTIFACTS_DIR=.mvp-artifacts/<id>` (along with matching Cosmos settings).
 
-`dev.py` owns all three child processes and sets the environment they need (`WORKSPACE`,
-`POOL_MANAGEMENT_ENDPOINT=http://localhost:8080`, the `LOG_*` trace vars) and loads `.env`.
-(`POOL_MANAGEMENT_ENDPOINT` points the orchestrator at the single local session container as if it
-were the production ACA session pool.) To restart, stop `dev.py` and relaunch it — don't run the
-services by hand without those vars, or uploads and tracing will misbehave.
-
-### Selecting the agent harness
-
-The session container runs either harness, chosen at launch by `AGENT_BACKEND` (default `copilot`):
+## Deterministic verification
 
 ```bash
-uv run dev.py                          # GitHub Copilot SDK (default)
-AGENT_BACKEND=deepagents uv run dev.py  # LangGraph Deep Agents
+npm run verify
 ```
 
-See [harnesses.md](harnesses.md). The startup log prints `Agent backend: <name>` so the active
-harness is unambiguous.
+`npm run verify` performs repository-local locks, focused tests, deterministic MVP evidence checks, Waza readiness validation, frontend contract/lint/build checks, shell syntax, Bicep compilation, and whitespace checking. It does not run an Azure deployment, a browser journey, or a model gate.
 
-## Configuration
+`npm run test:mvp-evidence` is a deterministic source/oracle check. `npm run eval:waza:check` downloads or verifies a checksum-pinned Waza binary under ignored local evidence output, then validates the one product skill and evaluation schema; it is a readiness check, not product behavior proof.
 
-**Minimum to boot:** `AZURE_ENDPOINT`, `AZURE_DEPLOYMENT`, and the `COSMOS_*` vars — app state is
-required and fails loud if Cosmos is unreachable. Search and ADLS are optional and unlock RAG and
-upload-conversion respectively. Core variables (see [`.env.example`](../.env.example) for the
-complete, annotated list):
+`npm run eval:waza:gate` and `npm run eval:waza:advisory` make external Copilot/model calls. Live MVP evaluation also calls the configured model; it and Playwright require the user-provided emulator and running local services. Run them only with deliberate human authorization; review the resulting state, structured events, and demo output with a human rather than treating an assistant response or pass label as sufficient proof.
 
-| Var | Purpose |
-|---|---|
-| `AZURE_ENDPOINT` | Azure OpenAI / Foundry resource endpoint |
-| `AZURE_DEPLOYMENT` | Model deployment name (e.g. `gpt-4.1`) |
-| `AZURE_API_VERSION` | Azure OpenAI API version (default `2024-10-21`) |
-| `COSMOS_ENDPOINT` / `COSMOS_DATABASE` / `COSMOS_CONTAINER` | App-state store (AAD-only) |
-| `AZURE_SEARCH_ENDPOINT` / `AZURE_SEARCH_KEY` | Document retrieval — see [retrieval.md](retrieval.md) |
-| `ADLS_ACCOUNT_NAME` / `ADLS_FILESYSTEM` | Upload + conversion pipeline — see [retrieval.md](retrieval.md#document-upload-and-conversion) |
-| `AGENT_BACKEND` | `copilot` (default) or `deepagents` |
-| `CHAT_TIMEOUT_SECONDS` | Per-turn agent timeout (default 300) |
-| `LOG_TRACE` / `LOG_RAW_SDK_EVENTS` / `LOG_TRACE_DIR` | Local trace logging (below) |
+## Live MVP evaluation scope
 
-Authentication (`API_AUTH_REQUIRED`, `ENTRA_*`) and the deployment-only variables are documented in
-[`.env.example`](../.env.example) and [deployment.md](deployment.md).
+The default `npm run eval:mvp` run uses `MVP_EVAL_SCOPE=all`: it executes both the atomic cases and the versioned three-turn workflow. Use it for the full local readiness evidence.
 
-## Tracing
-
-With `LOG_TRACE=true` and `LOG_RAW_SDK_EVENTS=true` (both set by `dev.py`), each run writes:
-
-- `logs/trace.jsonl` — structured cross-tier trace (HTTP requests, tool starts/ends with outcomes,
-  turn boundaries), truncated per session for easy isolation.
-- `logs/sdk-events/<session_id>.jsonl` — the per-session raw agent event stream.
-
-These are the source of truth for reconciling what the UI showed against what the agent actually
-did.
-
-## Testing
-
-Per [`CLAUDE.md`](../CLAUDE.md), the only valid test is **Playwright driving the real frontend as a
-user**, with screenshots examined and reconciled against the traces above — not API-only checks or
-"it compiles." The repo-local discipline is in the `localhost-ui-validation` skill.
-
-The core journey runner walks the core capabilities (navigation, task/event CRUD, document draft,
-RAG), screenshots each step, and reconciles the rendered UI against `/app/state`:
+After starting the isolated `demo1` stack above, run a live evaluator from a separate parent shell with the matching isolation values. The launcher passes its calculated values only to child processes, so the evaluator needs these explicit exports:
 
 ```bash
-node scripts/deepagents_poc.mjs      # → screenshots/deepagents-poc/ + state dumps
+export CSA_LOCAL_RUN_ID=demo1
+export WORKSPACE=.local-runs/demo1/workspace
+export ARTIFACTS_DIR=.mvp-artifacts/demo1
+export IDENTITY_MODE=demo
+export DEMO_PASSWORD='local-only-secret'
+export COSMOS_ENDPOINT='http://localhost:8081'
+export COSMOS_DATABASE='csa_workbench_demo1_local'
+export COSMOS_CONTAINER='appstate_demo1_local'
+export MVP_API_URL='http://localhost:18000'
+export MVP_RAW_TRACE_ROOT='.local-runs/demo1/logs/sdk-events'
+export MVP_RESET_BEFORE_RUN=1
+MVP_EVAL_SCOPE=workflow npm run eval:mvp
 ```
 
-It is named for its origin (the Deep Agents POC) but is harness-agnostic — it runs against whichever
-harness the stack was launched with, so the same journey validates both. It does **not** cover the
-Copilot-only Schedules/Library tools; `scripts/` holds additional targeted journeys (e.g.
-`flow_crud_e2e.mjs`, `flow_reminders_e2e.mjs`) for those.
+`MVP_EVAL_SCOPE` accepts only `all` (the default), `atomic`, or `workflow`; an invalid value fails before the evaluator makes live calls. `workflow` performs one guarded fixture reset, one session, and the three versioned workflow turns only. It is useful after a transient provider limit, but it is subset evidence and does not replace `npm run eval:mvp` full readiness.
 
-Frontend checks:
+## Browser validation
+
+Run this only with deliberate human authorization, after the isolated stack is already running and its Cosmos emulator, model, and browser prerequisites are available. From a separate parent shell for the `demo1` ports above, use the matching isolation values:
 
 ```bash
-cd frontend && npm run lint     # eslint
-cd frontend && npm run build    # production build
+export CSA_LOCAL_RUN_ID=demo1
+export WORKSPACE=.local-runs/demo1/workspace
+export ARTIFACTS_DIR=.mvp-artifacts/demo1
+export IDENTITY_MODE=demo
+export DEMO_PASSWORD='local-only-secret'
+export COSMOS_ENDPOINT='http://localhost:8081'
+export COSMOS_DATABASE='csa_workbench_demo1_local'
+export COSMOS_CONTAINER='appstate_demo1_local'
+export MVP_APP_URL='http://localhost:13000'
+export MVP_API_URL='http://localhost:18000'
+export MVP_RAW_TRACE_ROOT='.local-runs/demo1/logs/sdk-events'
+export MVP_RESET_BEFORE_RUN=1
+npm run playwright:mvp
 ```
+
+The guarded reset and browser run validate this exact local revision only. They do not validate Azure deployment or Entra behavior, and this runbook does not claim that the browser validation has run.
