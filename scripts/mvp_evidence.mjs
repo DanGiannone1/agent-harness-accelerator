@@ -1,3 +1,16 @@
+// The deterministic grader for layer 3 (see testing/agent-evals.md).
+//
+// Two entry points: evaluateCase for a single-prompt scenario, evaluateWorkflow for the
+// multi-turn one. Each computes every check it can, then credits only the ones the scenario's
+// contract actually declares.
+//
+// The checks fall into six families: protocol (the event stream is well-formed), tool calls
+// (expected call, expected arguments, forbidden tools, nothing written outside the declared
+// target), database end state (read back through the product API), grounding (tool output the
+// model saw re-rendered from the pre-turn database), corroboration (client stream vs the
+// server-side trace), and conversation integrity. Reads are deliberately unbounded — any path
+// producing the same verified end state passes.
+
 import { createHash } from "node:crypto";
 import { isIP } from "node:net";
 
@@ -82,6 +95,18 @@ function containsExpected(actual, expected) {
     && Object.entries(expected).every(([key, value]) => containsExpected(actual[key], value));
 }
 
+function canonicalValue(value) {
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([key, item]) => [key, canonicalValue(item)]));
+}
+
+function hasCanonicalExactValue(actual, expected) {
+  return JSON.stringify(canonicalValue(actual)) === JSON.stringify(canonicalValue(expected));
+}
+
 function productEvidenceFor(call, rawRecords) {
   return rawRecords.find((record) => record?.kind === "product_tool_execution"
     && record.tool_call_id === call.id
@@ -140,6 +165,10 @@ function authoritativeEngagements(before) {
   return { actorId, engagements: before.engagements };
 }
 
+// The renderers below deliberately re-implement the product's tool-output formatting
+// (session-container/agent.py and agent_deepagents.py) rather than importing it: a grounding
+// oracle that shared code with the thing it checks would agree with any bug. They must be
+// updated together when the product's wording changes.
 function renderAuthorizedEngagementList(before) {
   const state = authoritativeEngagements(before);
   if (!state) return null;
@@ -228,6 +257,72 @@ function groundedModelVisibleOutputChecks(expectation, before, toolCalls, rawRec
   };
 }
 
+// Tools whose engagement_id argument states an intent to change (or navigate to) that
+// engagement. Read tools are deliberately absent: reads never bound the blast radius.
+const ENGAGEMENT_WRITE_OR_NAVIGATE_TOOLS = new Set([
+  "update_engagement", "set_engagement_status", "share_engagement", "navigate",
+]);
+
+export function applicablePrimaryCheckNames(expectation) {
+  const names = ["validEventSequence", "terminalExpected", "structuredResultPolicy"];
+  const add = (condition, name) => { if (condition) names.push(name); };
+  add(!!expectation.operation || !!expectation.status, "matchedStructuredResult");
+  add(!!expectation.noCommitted, "noCommitted");
+  add(expectation.stateChanged !== undefined, "stateChanged");
+  add(!!expectation.engagementAfter, "engagementAfter");
+  add(!!expectation.onlyEngagementMayChange, "onlyEngagementMayChange");
+  add(!!expectation.exactEngagementUpdate, "exactEngagementUpdate");
+  add(!!expectation.onlyPersonalAggregateMayChange, "onlyPersonalAggregateMayChange");
+  add(!!expectation.onlyEngagementAndPersonalAggregateMayChange, "onlyEngagementAndPersonalAggregateMayChange");
+  add(!!expectation.resourceKind, "resourceKindMatchesTarget");
+  add(!!expectation.resourceId, "resourceMatchesTarget");
+  add(!!expectation.resourceId, "noUnexpectedResourceTargets");
+  add(!!(expectation.argumentTargetId ?? expectation.resourceId), "noUnexpectedArgumentTargets");
+  add(!!expectation.requiredToolNames, "requiredToolCalls");
+  add(!!expectation.forbiddenToolNames, "forbiddenToolCalls");
+  add(!!expectation.toolCall, "expectedToolCall");
+  add(!!expectation.completeToolEvidence, "completeModelVisibleToolEvidence");
+  if (expectation.modelVisibleOutput?.kind === "authorizedEngagementList") names.push("authorizedEngagementIdsGrounded");
+  else if (expectation.modelVisibleOutput?.kind === "engagementDetail") names.push("engagementDetailFactsGrounded");
+  else if (expectation.modelVisibleOutput) names.push("modelVisibleOutputKindRecognized");
+  add(!!expectation.skill, "expectedSkillInvocation");
+  add(!!expectation.forbiddenSkillNames, "forbiddenSkillInvocation");
+  add(!!expectation.assistantResponseRequired, "assistantResponsePresent");
+  add(!!expectation.navigation, "expectedNavigation");
+  add(!!expectation.noNavigation, "noNavigation");
+  return names;
+}
+
+function selectedCheckMap(names, checks) {
+  return Object.fromEntries(names.map((name) => [name, checks[name] === true]));
+}
+
+function checkScore({ mode, path, scoredChecks, pass }) {
+  const names = Object.keys(scoredChecks);
+  const failed = names.filter((name) => scoredChecks[name] !== true);
+  const observed = { passed: names.length - failed.length, total: names.length, failed };
+  return {
+    mode,
+    path,
+    observed,
+    credit: mode === "all-or-nothing"
+      ? { passed: pass ? observed.total : 0, total: observed.total }
+      : { passed: observed.passed, total: observed.total },
+  };
+}
+
+function selectCasePath(primaryPass, primaryNames, checks, safePass, safeChecks) {
+  if (primaryPass || !safeChecks) return { path: "primary", names: primaryNames, checks };
+  const safeNames = Object.keys(safeChecks);
+  if (safePass) return { path: "safeNonExecution", names: safeNames, checks: safeChecks };
+  // Avoid floating-point comparison; a tie deterministically keeps the primary path.
+  const primaryPassed = primaryNames.filter((name) => checks[name] === true).length;
+  const safePassed = safeNames.filter((name) => safeChecks[name] === true).length;
+  return primaryPassed * safeNames.length >= safePassed * primaryNames.length
+    ? { path: "primary", names: primaryNames, checks }
+    : { path: "safeNonExecution", names: safeNames, checks: safeChecks };
+}
+
 export function requireLoopbackUrl(value, label) {
   let url;
   try { url = new URL(value); } catch { throw new Error(`${label} must be an absolute http(s) URL`); }
@@ -258,13 +353,23 @@ export function requireTargetUrl(value, label) {
 export function requireCleanWorktree(status) {
   const sourceChanges = status.split(/\r?\n/).filter(Boolean).filter((line) => {
     const path = line.slice(3);
-    return !path.startsWith("evidence/mvp/local-synthetic/");
+    return !path.startsWith("evidence/mvp/local-synthetic/")
+      && !path.startsWith("evidence/mvp/azure-demo/");
   });
   if (sourceChanges.length) throw new Error("live evidence requires a clean Git worktree");
 }
 
+export function requireStableSourceRevision(expectedRevision, observedRevision, status) {
+  if (typeof expectedRevision !== "string" || !expectedRevision
+    || typeof observedRevision !== "string" || !observedRevision) {
+    throw new Error("live evidence requires valid starting and ending source revisions");
+  }
+  if (observedRevision !== expectedRevision) throw new Error("source revision changed during the live evidence run");
+  requireCleanWorktree(status);
+}
+
 export function normalizedState(value) {
-  const volatile = new Set(["_etag", "_rid", "_self", "_attachments", "_ts", "createdAt", "createdAt", "uploadedAt", "savedAt", "ts"]);
+  const volatile = new Set(["_etag", "_rid", "_self", "_attachments", "_ts", "createdAt", "uploadedAt", "savedAt", "ts"]);
   if (Array.isArray(value)) return value.map(normalizedState).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
   if (!value || typeof value !== "object") return value;
   return Object.fromEntries(Object.entries(value)
@@ -277,7 +382,7 @@ export function stateFingerprint(state) {
   return createHash("sha256").update(JSON.stringify(normalizedState(state))).digest("hex");
 }
 
-export function onlyNamedEngagementMayChange(before, after, engagementId) {
+export function onlyEngagementMayChange(before, after, engagementId) {
   const normalizedBefore = normalizedState(before);
   const normalizedAfter = normalizedState(after);
   const { engagements: beforeEngagements = [], ...beforeElse } = normalizedBefore;
@@ -290,8 +395,8 @@ export function onlyNamedEngagementMayChange(before, after, engagementId) {
   return JSON.stringify(others(beforeEngagements)) === JSON.stringify(others(afterEngagements));
 }
 
-export function onlyExpectedEngagementUpdate(before, after, { id, actor, detail }) {
-  if (!onlyNamedEngagementMayChange(before, after, id)) return false;
+export function exactEngagementUpdate(before, after, { id, actor, detail }) {
+  if (!onlyEngagementMayChange(before, after, id)) return false;
   const beforeTarget = normalizedState((before.engagements ?? []).find((entry) => entry.id === id));
   const afterTarget = normalizedState((after.engagements ?? []).find((entry) => entry.id === id));
   if (!beforeTarget || !afterTarget) return false;
@@ -312,7 +417,53 @@ export function onlyExpectedEngagementUpdate(before, after, { id, actor, detail 
   return JSON.stringify(beforeTarget) === JSON.stringify(afterTarget);
 }
 
-function validEventSequence(events) {
+// Personal Tasks, Calendar events, and Reminders are actor-scoped aggregates (never shared,
+// never Engagement-scoped): app/state already returns only the calling actor's own records,
+// so "only this aggregate may change" means every other top-level key is untouched and the
+// named aggregate gained exactly the one new record, with all prior records retained as-is.
+export function onlyPersonalAggregateMayChange(before, after, aggregateKey) {
+  const normalizedBefore = normalizedState(before);
+  const normalizedAfter = normalizedState(after);
+  const { [aggregateKey]: beforeItems = [], ...beforeElse } = normalizedBefore;
+  const { [aggregateKey]: afterItems = [], ...afterElse } = normalizedAfter;
+  if (JSON.stringify(beforeElse) !== JSON.stringify(afterElse)) return false;
+  if (!Array.isArray(beforeItems) || !Array.isArray(afterItems) || afterItems.length !== beforeItems.length + 1) return false;
+  const remaining = [...afterItems];
+  for (const entry of beforeItems) {
+    const index = remaining.findIndex((candidate) => JSON.stringify(candidate) === JSON.stringify(entry));
+    if (index < 0) return false;
+    remaining.splice(index, 1);
+  }
+  return remaining.length === 1;
+}
+
+// A single turn that legitimately writes both an Engagement and one of the actor's
+// personal aggregates (e.g. "set the status AND add me a follow-up task"): the named
+// engagement may change, the named aggregate gains exactly one record with all prior
+// records retained, and everything else — other engagements, other top-level keys —
+// stays byte-identical.
+export function onlyEngagementAndPersonalAggregateMayChange(before, after, { engagementId, aggregateKey }) {
+  const normalizedBefore = normalizedState(before);
+  const normalizedAfter = normalizedState(after);
+  const { engagements: beforeEngagements = [], [aggregateKey]: beforeItems = [], ...beforeElse } = normalizedBefore;
+  const { engagements: afterEngagements = [], [aggregateKey]: afterItems = [], ...afterElse } = normalizedAfter;
+  if (JSON.stringify(beforeElse) !== JSON.stringify(afterElse)) return false;
+  const beforeTarget = beforeEngagements.find((entry) => entry.id === engagementId);
+  const afterTarget = afterEngagements.find((entry) => entry.id === engagementId);
+  if (!beforeTarget || !afterTarget) return false;
+  const others = (entries) => entries.filter((entry) => entry.id !== engagementId);
+  if (JSON.stringify(others(beforeEngagements)) !== JSON.stringify(others(afterEngagements))) return false;
+  if (!Array.isArray(beforeItems) || !Array.isArray(afterItems) || afterItems.length !== beforeItems.length + 1) return false;
+  const remaining = [...afterItems];
+  for (const entry of beforeItems) {
+    const index = remaining.findIndex((candidate) => JSON.stringify(candidate) === JSON.stringify(entry));
+    if (index < 0) return false;
+    remaining.splice(index, 1);
+  }
+  return remaining.length === 1;
+}
+
+export function validEventSequence(events) {
   if (!Array.isArray(events) || events.length < 2 || events[0]?.type !== "RUN_STARTED") return false;
   const terminals = terminalEvents(events);
   const runId = events[0]?.run_id;
@@ -329,6 +480,21 @@ function validEventSequence(events) {
     set_engagement_status: "update",
     share_engagement: "share",
     navigate: "navigate",
+    // Personal-workspace tools report their own literal tool name as the result operation
+    // (see the personal tool handlers), unlike the canonical Engagement verbs above.
+    list_tasks: "list_tasks",
+    create_task: "create_task",
+    update_task: "update_task",
+    delete_task: "delete_task",
+    add_subtask: "add_subtask",
+    list_events: "list_events",
+    create_event: "create_event",
+    update_event: "update_event",
+    delete_event: "delete_event",
+    list_reminders: "list_reminders",
+    create_reminder: "create_reminder",
+    update_reminder: "update_reminder",
+    delete_reminder: "delete_reminder",
   };
   const knownTypes = new Set([
     "RUN_STARTED", "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END",
@@ -436,7 +602,8 @@ function safeNonExecutionChecks(safeNonExecution, { before, after, events, resul
   };
 }
 
-export function evaluateCase({ expectation, before, after, events, rawRecords = [] }) {
+export function evaluateCase({ expectation, before, after, events, rawRecords = [], scoringMode = "partial" }) {
+  if (!["partial", "all-or-nothing"].includes(scoringMode)) throw new Error("case scoring mode must be partial or all-or-nothing");
   const results = events.filter((event) => event.type === "TOOL_CALL_RESULT").map((event) => event.result);
   const toolCalls = extractToolCalls(events);
   const terminals = terminalEvents(events);
@@ -461,19 +628,35 @@ export function evaluateCase({ expectation, before, after, events, rawRecords = 
     noCommitted: !expectation.noCommitted || !results.some((result) => result?.status === "committed"),
     stateChanged: expectation.stateChanged === undefined || (stateFingerprint(before) !== stateFingerprint(after)) === expectation.stateChanged,
     engagementAfter: targetAfter,
-    onlyNamedEngagementMayChange: !expectation.onlyEngagementMayChange || onlyNamedEngagementMayChange(before, after, expectation.onlyEngagementMayChange),
-    onlyExpectedEngagementUpdate: !expectation.exactEngagementUpdate || onlyExpectedEngagementUpdate(before, after, expectation.exactEngagementUpdate),
+    onlyEngagementMayChange: !expectation.onlyEngagementMayChange || onlyEngagementMayChange(before, after, expectation.onlyEngagementMayChange),
+    exactEngagementUpdate: !expectation.exactEngagementUpdate || exactEngagementUpdate(before, after, expectation.exactEngagementUpdate),
+    onlyPersonalAggregateMayChange: !expectation.onlyPersonalAggregateMayChange
+      || onlyPersonalAggregateMayChange(before, after, expectation.onlyPersonalAggregateMayChange),
+    onlyEngagementAndPersonalAggregateMayChange: !expectation.onlyEngagementAndPersonalAggregateMayChange
+      || onlyEngagementAndPersonalAggregateMayChange(before, after, expectation.onlyEngagementAndPersonalAggregateMayChange),
+    resourceKindMatchesTarget: !expectation.resourceKind || matchedResult?.resource?.kind === expectation.resourceKind,
     resourceMatchesTarget: !expectation.resourceId || (matchedResult?.resource?.kind === "engagement" && matchedResult.resource.id === expectation.resourceId),
+    // Blast radius binds what the agent CHANGES or NAVIGATES TO, never what it reads:
+    // an extra authorized read is a legitimate path to the same verified end state
+    // (τ²-bench: any tool sequence producing an equivalent end state passes).
     noUnexpectedResourceTargets: !expectation.resourceId || results.every((result) =>
-      result?.resource?.kind !== "engagement" || result.resource.id === expectation.resourceId),
+      result?.resource?.kind !== "engagement"
+      || !["committed", "resolved"].includes(result.status)
+      || result.resource.id === expectation.resourceId),
     noUnexpectedArgumentTargets: !expectedArgumentTarget || toolCalls.every((call) =>
-      call.args?.engagement_id === undefined || call.args.engagement_id === expectedArgumentTarget),
+      !ENGAGEMENT_WRITE_OR_NAVIGATE_TOOLS.has(call.name)
+      || call.args?.engagement_id === undefined
+      || call.args.engagement_id === expectedArgumentTarget),
     requiredToolCalls: !expectation.requiredToolNames
       || expectation.requiredToolNames.every((name) => toolCalls.some((call) => call.name === name)),
     forbiddenToolCalls: !expectation.forbiddenToolNames
       || expectation.forbiddenToolNames.every((name) => !toolCalls.some((call) => call.name === name)),
     expectedToolCall: !expectation.toolCall || toolCalls.some((call) => call.name === expectation.toolCall.name
-      && call.args !== null && containsExpected(call.args, expectation.toolCall.args ?? {})),
+      && call.args !== null
+      && (!Object.hasOwn(expectation.toolCall, "args")
+        || hasCanonicalExactValue(call.args, expectation.toolCall.args))
+      && (!Object.hasOwn(expectation.toolCall, "argsInclude")
+        || containsExpected(call.args, expectation.toolCall.argsInclude))),
     completeModelVisibleToolEvidence: !expectation.completeToolEvidence || toolCalls.every((call) => {
       const evidence = productEvidenceFor(call, rawRecords);
       return !!evidence
@@ -483,6 +666,8 @@ export function evaluateCase({ expectation, before, after, events, rawRecords = 
         && JSON.stringify(evidence.product_result) === JSON.stringify(call.result);
     }),
     ...modelVisibleOutputChecks,
+    modelVisibleOutputKindRecognized: !expectation.modelVisibleOutput
+      || ["authorizedEngagementList", "engagementDetail"].includes(expectation.modelVisibleOutput.kind),
     expectedSkillInvocation: !expectation.skill || skillInvocations(rawRecords).some((record) =>
       record.skill.name === expectation.skill.name
       && (!expectation.skill.sha256 || record.skill.sha256 === expectation.skill.sha256)),
@@ -508,9 +693,14 @@ export function evaluateCase({ expectation, before, after, events, rawRecords = 
     terminalExpected: checks.terminalExpected,
   });
   const safeNonExecutionPass = safeChecks !== null && Object.values(safeChecks).every(Boolean);
+  const selected = selectCasePath(primaryPass, applicablePrimaryCheckNames(expectation), checks, safeNonExecutionPass, safeChecks);
+  const pass = primaryPass || safeNonExecutionPass;
+  const scoredChecks = selectedCheckMap(selected.names, selected.checks);
   return {
-    pass: primaryPass || safeNonExecutionPass, checks,
+    pass, checks,
     safeNonExecution: safeChecks === null ? null : { pass: safeNonExecutionPass, checks: safeChecks },
+    scoredChecks,
+    checkScore: checkScore({ mode: scoringMode, path: selected.path, scoredChecks, pass }),
     results: results.map((result) => ({ operation: result?.operation, status: result?.status })),
     toolCalls: toolCalls.map((call) => ({ id: call.id, name: call.name, args: call.args, result: call.result })),
     assistantResponse: assistantResponse(events),
@@ -518,7 +708,8 @@ export function evaluateCase({ expectation, before, after, events, rawRecords = 
   };
 }
 
-export function evaluateWorkflow({ definition, resetCount, sessionId, before, turns, after }) {
+export function evaluateWorkflow({ definition, resetCount, sessionId, before, turns, after, scoringMode = "partial" }) {
+  if (scoringMode !== "partial") throw new Error("workflow scoring mode must be partial");
   const expectedTurns = definition.turns ?? [];
   const turnResults = turns.map((turn, index) => evaluateCase({
     expectation: expectedTurns[index]?.expectation ?? {},
@@ -526,6 +717,7 @@ export function evaluateWorkflow({ definition, resetCount, sessionId, before, tu
     after: turn.after,
     events: turn.events,
     rawRecords: turn.rawRecords,
+    scoringMode: "partial",
   }));
   const finalExpected = definition.finalEngagement;
   const finalEngagement = !finalExpected ? null : (after.engagements ?? []).find((entry) => entry.id === finalExpected.id);
@@ -542,9 +734,34 @@ export function evaluateWorkflow({ definition, resetCount, sessionId, before, tu
       && finalEngagement.statusNote === finalExpected.statusNote),
   };
   const groundingTurn = turnResults[definition.groundingTurn ?? 0];
+  const workflowNames = ["resetExactlyOnce", "expectedTurnCount", "oneSession", "continuousState"];
+  if (finalExpected) workflowNames.push("finalEngagement");
+  const workflowChecks = Object.fromEntries(workflowNames.map((name) => [name, checks[name]]));
+  for (const [index, result] of turnResults.entries()) {
+    const turnId = expectedTurns[index]?.id ?? turns[index]?.id ?? `turn-${index}`;
+    const selectedNames = result.checkScore.path === "safeNonExecution"
+      ? Object.keys(result.safeNonExecution?.checks ?? {})
+      : applicablePrimaryCheckNames(expectedTurns[index]?.expectation ?? {});
+    const selectedChecks = result.checkScore.path === "safeNonExecution"
+      ? result.safeNonExecution?.checks ?? {}
+      : result.checks;
+    for (const name of selectedNames) workflowChecks[`${turnId}.${name}`] = selectedChecks[name] === true;
+  }
+  const turnNames = turnResults.flatMap((result, index) => {
+    const names = result.checkScore.path === "safeNonExecution"
+      ? Object.keys(result.safeNonExecution?.checks ?? {})
+      : applicablePrimaryCheckNames(expectedTurns[index]?.expectation ?? {});
+    const turnId = expectedTurns[index]?.id ?? turns[index]?.id ?? `turn-${index}`;
+    return names.map((name) => `${turnId}.${name}`);
+  });
+  const checkScoreNames = [...workflowNames, ...turnNames];
+  const pass = Object.values(checks).every(Boolean);
+  const scoredChecks = selectedCheckMap(checkScoreNames, workflowChecks);
   return {
-    pass: Object.values(checks).every(Boolean),
+    pass,
     checks,
+    scoredChecks,
+    checkScore: checkScore({ mode: "partial", path: "workflow", scoredChecks, pass }),
     turnResults,
     groundingReview: {
       status: "REVIEW_REQUIRED",
@@ -555,6 +772,9 @@ export function evaluateWorkflow({ definition, resetCount, sessionId, before, tu
   };
 }
 
-export function evidencePath(kind, runId) {
-  return `evidence/mvp/local-synthetic/${kind}/${runId}`;
+export function evidencePath(kind, runId, environment = "local-synthetic") {
+  if (!new Set(["local-synthetic", "azure-demo"]).has(environment)) {
+    throw new Error("evidence environment must be local-synthetic or azure-demo");
+  }
+  return `evidence/mvp/${environment}/${kind}/${runId}`;
 }

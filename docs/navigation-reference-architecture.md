@@ -2,4 +2,5 @@
 
 > **Authority:** Compatibility pointer only; it defines no navigation contract.
 
-Use [capabilities/navigation.md](capabilities/navigation.md) for the current structured-navigation boundary.
+Use the current [experience architecture](architecture/capabilities/experience.md) and proposed
+[navigation reference architecture](reference-architectures/navigation.md).

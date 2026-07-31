@@ -211,6 +211,7 @@ __marimo__/
 test-results/
 playwright-report/
 evidence/mvp/local-synthetic/
+evidence/mvp/azure-demo/
 /.mvp-artifacts/
 /.local-runs/
 
@@ -236,3 +237,6 @@ logs/
 # Engagement artifact bytes (local dev backend)
 /artifacts/
 .claude/settings.local.json
+
+# Claude worktrees are session-scoped checkouts, never repo content.
+.claude/worktrees/

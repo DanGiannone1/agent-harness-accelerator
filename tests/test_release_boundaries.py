@@ -3,19 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import sys
 import time
 from pathlib import Path
 
 import httpx
-import jwt
 import pytest
-from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.hazmat.primitives.asymmetric import padding
-from cryptography.hazmat.primitives import hashes
-from jwt.exceptions import PyJWKClientConnectionError, PyJWKClientError
 from starlette.requests import Request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +20,7 @@ import artifact_store
 import app as orchestrator
 import session_manager
 from session_manager import SessionManager, _RuntimeServiceAuth
+from mise_validation import TokenRejected, ValidationUnavailable
 from workload_auth import EntraTokenVerifier, WorkloadAuthConfig, WorkloadAuthenticator
 from workbench_core.request_limits import (
     MAX_EDIT_CONTENT_BYTES,
@@ -44,55 +39,44 @@ def _request(headers: dict[str, str] | None = None, path: str = "/session") -> R
 
 def _config() -> WorkloadAuthConfig:
     return WorkloadAuthConfig(
-        mode="entra", tenant_id="tenant-id", audience="api://runtime",
+        mode="entra", tenant_id="tenant-id", audience="runtime-client-id",
         caller_object_id="orchestrator-object-id", required_role="invoke",
+        validation_endpoint="http://127.0.0.1:8081/Validate",
     )
 
 
-class _SigningKey:
-    def __init__(self, key: object):
-        self.key = key
-
-
-class _Jwks:
-    def __init__(self, key: object):
-        self.key = key
-
-    def get_signing_key_from_jwt(self, token: str) -> _SigningKey:
-        return _SigningKey(self.key)
-
-
-def _token(private_key: object, **overrides: object) -> str:
-    claims = {
-        "exp": int(time.time()) + 300,
+def _claims(**overrides: object) -> dict[str, object]:
+    return {
         "iss": "https://login.microsoftonline.com/tenant-id/v2.0",
-        "aud": "api://runtime",
+        "aud": "runtime-client-id",
         "tid": "tenant-id",
         "oid": "orchestrator-object-id",
         "roles": ["invoke"],
         **overrides,
     }
-    if not isinstance(claims["iss"], str):
-        def encode_segment(value: object) -> bytes:
-            return base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).rstrip(b"=")
 
-        signing_input = b".".join((
-            encode_segment({"alg": "RS256", "kid": "test-key", "typ": "JWT"}),
-            encode_segment(claims),
-        ))
-        signature = private_key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
-        return f"{signing_input.decode()}.{base64.urlsafe_b64encode(signature).rstrip(b'=').decode()}"
-    return jwt.encode(claims, private_key, algorithm="RS256", headers={"kid": "test-key"})
+
+class _ClaimsValidator:
+    def __init__(self, claims: dict[str, object] | None = None, error: Exception | None = None):
+        self.claims = claims or _claims()
+        self.error = error
+
+    async def verify(self, _token: str) -> dict[str, object]:
+        if self.error:
+            raise self.error
+        return self.claims
 
 
 @pytest.mark.parametrize("name", [
     "WORKLOAD_ENTRA_TENANT_ID", "WORKLOAD_ENTRA_AUDIENCE", "WORKLOAD_ENTRA_CALLER_OBJECT_ID",
+    "MISE_VALIDATION_ENDPOINT",
 ])
 def test_entra_workload_config_requires_all_identity_values(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     monkeypatch.setenv("WORKLOAD_AUTH_MODE", "entra")
     monkeypatch.setenv("WORKLOAD_ENTRA_TENANT_ID", "tenant")
-    monkeypatch.setenv("WORKLOAD_ENTRA_AUDIENCE", "api://runtime")
+    monkeypatch.setenv("WORKLOAD_ENTRA_AUDIENCE", "runtime-client-id")
     monkeypatch.setenv("WORKLOAD_ENTRA_CALLER_OBJECT_ID", "orchestrator")
+    monkeypatch.setenv("MISE_VALIDATION_ENDPOINT", "http://127.0.0.1:8081/Validate")
     monkeypatch.delenv(name)
     with pytest.raises(ValueError, match=name):
         WorkloadAuthConfig.from_env().validate()
@@ -115,55 +99,46 @@ def test_workload_config_defaults_off_and_rejects_unknown_mode(monkeypatch: pyte
     {"iss": "https://login.microsoftonline.com/another-tenant/v2.0"},
     {"iss": []},
     {"iss": 42},
-    {"exp": int(time.time()) - 1},
 ])
 def test_workload_token_rejects_wrong_tenant_audience_caller_or_role(overrides: dict[str, object]) -> None:
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    verifier = EntraTokenVerifier(_config(), _Jwks(private_key.public_key()))
+    verifier = EntraTokenVerifier(_config(), _ClaimsValidator(_claims(**overrides)))
     authenticator = WorkloadAuthenticator(_config(), verifier)
     response = asyncio.run(authenticator.authenticate(
-        _request({"Authorization": f"Bearer {_token(private_key, **overrides)}"})
+        _request({"Authorization": "Bearer token"})
     ))
     assert response is not None
     assert response.status_code == 401
     assert response.body == b'{"detail":"Unauthorized"}'
 
 
-def test_workload_token_requires_bearer_and_accepts_valid_signed_token() -> None:
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    verifier = EntraTokenVerifier(_config(), _Jwks(private_key.public_key()))
+def test_workload_token_requires_bearer_and_accepts_mise_validated_claims() -> None:
+    verifier = EntraTokenVerifier(_config(), _ClaimsValidator())
     authenticator = WorkloadAuthenticator(_config(), verifier)
 
     missing = asyncio.run(authenticator.authenticate(_request({"X-User-Id": "dan"})))
     assert missing is not None and missing.status_code == 401
-    valid_request = _request({"Authorization": f"Bearer {_token(private_key)}", "X-User-Id": "dan"})
+    valid_request = _request({"Authorization": "Bearer token", "X-User-Id": "dan"})
     assert asyncio.run(authenticator.authenticate(valid_request)) is None
     assert valid_request.state.workload_authenticated is True
 
 
-def test_workload_auth_only_exempts_health_and_reports_jwks_connection_outage() -> None:
-    class UnavailableJwks:
-        def get_signing_key_from_jwt(self, token: str) -> _SigningKey:
-            raise PyJWKClientConnectionError("JWKS unavailable")
-
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    authenticator = WorkloadAuthenticator(_config(), EntraTokenVerifier(_config(), UnavailableJwks()))
+def test_workload_auth_only_exempts_health_and_reports_sidecar_outage() -> None:
+    authenticator = WorkloadAuthenticator(
+        _config(), EntraTokenVerifier(_config(), _ClaimsValidator(error=ValidationUnavailable("offline"))),
+    )
     assert asyncio.run(authenticator.authenticate(_request(path="/health"))) is None
     unavailable = asyncio.run(authenticator.authenticate(
-        _request({"Authorization": f"Bearer {_token(private_key)}"})
+        _request({"Authorization": "Bearer token"})
     ))
     assert unavailable is not None and unavailable.status_code == 503
 
 
-def test_unknown_runtime_jwks_key_is_an_unauthorized_token() -> None:
-    class MissingKeyJwks:
-        def get_signing_key_from_jwt(self, token: str) -> _SigningKey:
-            raise PyJWKClientError("Unable to find a signing key")
-
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    authenticator = WorkloadAuthenticator(_config(), EntraTokenVerifier(_config(), MissingKeyJwks()))
+def test_sidecar_token_rejection_is_unauthorized() -> None:
+    authenticator = WorkloadAuthenticator(
+        _config(), EntraTokenVerifier(_config(), _ClaimsValidator(error=TokenRejected("invalid"))),
+    )
     response = asyncio.run(authenticator.authenticate(
-        _request({"Authorization": f"Bearer {_token(private_key)}"})
+        _request({"Authorization": "Bearer token"})
     ))
     assert response is not None and response.status_code == 401
 
@@ -172,17 +147,16 @@ def test_runtime_does_not_trust_user_header_before_entra_workload_auth(monkeypat
     from fastapi.testclient import TestClient
     import server
 
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     monkeypatch.setattr(
         server, "workload_authenticator",
-        WorkloadAuthenticator(_config(), EntraTokenVerifier(_config(), _Jwks(private_key.public_key()))),
+        WorkloadAuthenticator(_config(), EntraTokenVerifier(_config(), _ClaimsValidator())),
     )
     with TestClient(server.app) as client:
         assert client.get("/health").status_code == 200
         assert client.get("/session?identifier=0123456789abcdef", headers={"X-User-Id": "dan"}).status_code == 401
         assert client.get(
             "/session?identifier=0123456789abcdef",
-            headers={"Authorization": f"Bearer {_token(private_key)}", "X-User-Id": "dan"},
+            headers={"Authorization": "Bearer token", "X-User-Id": "dan"},
         ).status_code == 404
 
 
@@ -247,9 +221,12 @@ def test_active_sources_omit_dynamic_sessions_and_legacy_trace_tools() -> None:
         assert banned_label not in source, path
 
     trace = (ROOT / "frontend" / "src" / "components" / "ToolTrace.tsx").read_text()
+    # Tasks/Calendar tool names were restored as the T3 tranche of the issue #18
+    # recovery record (typed personal-workspace tools calling PersonalWorkspaceService);
+    # they are legitimately present in ToolTrace.tsx now. propose_memory, save_memory,
+    # delete_schedule (the public reminder tool is delete_reminder, not delete_schedule),
+    # and write_file remain genuinely dead and stay banned.
     for legacy_tool in (
-        "create_task", "update_task", "delete_task", "add_subtask", "list_tasks",
-        "create_event", "update_event", "delete_event", "list_events",
         "propose_memory", "save_memory", "delete_schedule", "write_file",
     ):
         assert legacy_tool not in trace
@@ -280,18 +257,18 @@ def test_local_cors_accepts_only_the_documented_loopback_aliases() -> None:
     assert orchestrator._cors_origins("https://demo.example.test") == ["https://demo.example.test"]
 
 
-def test_legacy_personal_scheduler_and_library_surfaces_are_absent() -> None:
+def test_manual_personal_routes_exist_without_scheduler_or_library_surfaces() -> None:
     routes = {route.path for route in orchestrator.app.routes}
-    assert not any(route.startswith("/sessions/{session_id}/tasks") for route in routes)
-    assert not any(route.startswith("/sessions/{session_id}/events") for route in routes)
-    assert not any(route.startswith("/sessions/{session_id}/schedules") for route in routes)
+    assert "/sessions/{session_id}/tasks" in routes
+    assert "/sessions/{session_id}/events" in routes
+    assert "/sessions/{session_id}/schedules" in routes
     assert not any(route.startswith("/sessions/{session_id}/library") for route in routes)
     assert not (ROOT / "scheduler.py").exists()
     assert not (ROOT / "email_acs.py").exists()
     assert not (ROOT / "session-container" / "library.py").exists()
 
 
-def test_supported_app_state_and_context_bundle_are_minimal(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_supported_app_state_includes_private_and_engagement_records(monkeypatch: pytest.MonkeyPatch) -> None:
     import appdb
 
     user = {
@@ -301,11 +278,19 @@ def test_supported_app_state_and_context_bundle_are_minimal(monkeypatch: pytest.
         "persona": {"role": "Product lead", "tone": "concise", "outputPrefs": "", "language": "English"},
     }
     engagements = [{"id": "eng-product-launch", "name": "Product Launch"}]
+    personal = {
+        "currentRoute": "/home", "personalTasks": [{"id": "t-1"}],
+        "calendarEvents": [{"id": "e-1"}], "reminders": [{"id": "s-1"}],
+    }
     monkeypatch.setattr(appdb, "get_user", lambda uid: user if uid == "dan" else None)
+    monkeypatch.setattr(appdb, "load_personal_workspace", lambda uid: personal if uid == "dan" else None)
     monkeypatch.setattr(appdb, "list_engagements_for", lambda uid: engagements if uid == "dan" else [])
     state = appdb.supported_app_state_for("dan")
-    assert set(state) == {"currentRoute", "engagements", "user"}
-    assert state["currentRoute"] == "/engagements"
+    assert set(state) == {"currentRoute", "personalTasks", "calendarEvents", "reminders", "engagements", "user"}
+    assert state["currentRoute"] == "/home"
+    assert state["personalTasks"] == personal["personalTasks"]
+    assert state["calendarEvents"] == personal["calendarEvents"]
+    assert state["reminders"] == personal["reminders"]
     assert state["engagements"] == engagements
     assert state["user"] == {
         "id": "dan", "username": "dan", "displayName": "Dan", "persona": user["persona"],
@@ -356,6 +341,31 @@ def test_runtime_image_packages_the_product_skill_runtime() -> None:
     assert "session-container/skills/" not in dockerfile
     assert (ROOT / "session-container" / "product-skills" / "engagement-meeting-prep" / "SKILL.md").is_file()
     assert not (ROOT / "session-container" / "skills").exists()
+
+
+def test_api_image_installs_the_tracing_extra_and_wires_setup() -> None:
+    assert "--extra tracing" in (ROOT / "Dockerfile").read_text()
+    assert "azure-monitor-opentelemetry" in (ROOT / "pyproject.toml").read_text()
+    assert "setup_tracing(app)" in (ROOT / "app.py").read_text()
+
+
+def test_tracing_shims_disable_log_and_metric_exporters() -> None:
+    # configure_azure_monitor overwrites its disable_logging/disable_metrics
+    # kwargs from these environment variables, so both shims must set them.
+    for path in (ROOT / "workbench_core" / "otel_tracing.py", ROOT / "session-container" / "tracing.py"):
+        source = path.read_text()
+        assert 'os.environ.setdefault("OTEL_LOGS_EXPORTER", "none")' in source
+        assert 'os.environ.setdefault("OTEL_METRICS_EXPORTER", "none")' in source
+
+
+def test_api_tracing_stays_disabled_without_a_connection_string(monkeypatch) -> None:
+    from fastapi import FastAPI
+
+    from workbench_core import otel_tracing
+
+    monkeypatch.delenv("APPLICATIONINSIGHTS_CONNECTION_STRING", raising=False)
+    otel_tracing.setup_tracing(FastAPI())
+    assert not otel_tracing.is_enabled()
 
 
 def test_session_upload_profile_excludes_conversion_dependencies_and_sources() -> None:
@@ -488,6 +498,35 @@ def test_artifact_frontend_uses_download_anchor_without_blob_navigation() -> Non
     assert "artifact-download-" in source
     assert "downloadEngagementArtifact" in api_source
     assert "openEngagementArtifact" not in api_source
+
+
+def test_json_body_limit_preserves_sse_streaming_responses() -> None:
+    """Regression: the bounded receive answered post-body polls with a synthetic
+    http.disconnect, which made Starlette cancel every StreamingResponse (all
+    live agent chat) behind this middleware. The buffered request must hand
+    subsequent receive() calls to the real channel."""
+    from fastapi import FastAPI
+    from fastapi.responses import StreamingResponse
+    from fastapi.testclient import TestClient
+
+    sse_app = FastAPI()
+    sse_app.add_middleware(JsonRequestBodyLimitMiddleware)
+
+    @sse_app.middleware("http")
+    async def outer(request, call_next):  # mirror the real apps: BaseHTTPMiddleware above the limiter
+        return await call_next(request)
+
+    @sse_app.post("/stream")
+    async def stream(body: dict) -> StreamingResponse:
+        async def events():
+            for index in range(3):
+                yield f"data: chunk-{index}\n\n"
+        return StreamingResponse(events(), media_type="text/event-stream")
+
+    with TestClient(sse_app) as client:
+        response = client.post("/stream", json={"prompt": "hello"})
+    assert response.status_code == 200
+    assert response.text.count("data: chunk-") == 3
 
 
 def test_json_body_limit_rejects_declared_chunked_and_untyped_edit_bodies_before_app_execution() -> None:
@@ -696,9 +735,13 @@ def test_library_search_is_not_started_or_routed() -> None:
     assert "import library" not in source
     assert "ensure_seeded_indexed" not in source
     assert '"/sessions/{session_id}/library' not in source
+    # The legacy unattended scheduler stays out: no legacy module/env names and no
+    # global recipient address. Reminder email ships via workbench_core.reminder_dispatch
+    # (identity-derived recipients, claim-before-send) per the issue #18 recovery record.
     assert "scheduler_loop" not in source
     assert "SCHEDULER_ENABLED" not in source
-    assert "azure-communication-email" not in (ROOT / "pyproject.toml").read_text()
+    assert "import email_acs" not in source
+    assert "REMINDER_EMAIL" not in source
     assert "library.py" not in (ROOT / "Dockerfile").read_text()
     assert "library.py" not in (ROOT / "session-container" / "Dockerfile").read_text()
 

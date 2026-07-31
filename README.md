@@ -1,43 +1,73 @@
 # CSA Workbench
 
-CSA Workbench is an internal MVP vertical-slice POC for solution-architect Engagement work. Its supported user surfaces are **Engagements**, **Assistant**, and **Settings**. The product is deliberately small: it is not a personal task, calendar, reminder, home, Library, Search, quick-links, scheduler, or generic workbench product.
+CSA Workbench is an internal workspace for Cloud Solution Architects. It brings shared customer
+Engagements, private tasks and calendar work, and an assistant into one application.
 
-## Choose a route
+The product is designed to be useful without AI. People can create and update Engagements, manage
+their own work, and share Engagements through the web application. The assistant provides another
+way to perform supported actions through the same application services.
 
-### Understand or demo the MVP
+## What you can do
 
-Start with the [MVP design](docs/design.md), then the [release and acceptance intent](docs/requirements.md). The [reference eval architecture](docs/evals-reference-architecture.md) defines the demo slice and evidence boundaries. For a manual demo, create or open an Engagement, then use the Assistant for the versioned meeting-prep, status-update, and open workflow.
+- Create and share customer Engagements with owner, editor, and viewer roles.
+- Track Engagement status, dates, tasks, conventions, and artifacts.
+- Manage private Tasks, Calendar events, and Reminders.
+- Ask the assistant to read or update supported records and open supported pages.
+- Prepare an Engagement meeting brief or run a personal weekly review.
 
-### Contribute or run it with a CLI coding agent
+## Main workflow
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md), [coding-agent setup](docs/coding-agent-setup.md), and the [local development runbook](docs/development.md). They route you to repository governance, safe local verification, and the human-owned Azure deployment path.
+A CSA creates or opens a customer Engagement, reviews its current status and delivery information,
+and shares it with the right team members. They can then ask the assistant to prepare a meeting
+brief, make a supported status change, and open the updated Engagement. Private Tasks, Calendar
+events, and Reminders remain available only to the signed-in user throughout that work.
 
-## MVP shape
+## How we test the assistant
 
-The web frontend, FastAPI API, and session runtime are separate processes. Engagement data is durable application state. Durable Engagement artifact metadata lives with the Engagement record and its bytes use the configured durable artifact backend; local development may use the isolated local artifact directory. Session files instead belong to an ephemeral assistant session and uploads are Markdown (`.md`) only.
+Testing follows a four-layer model — unit checks, integration checks, deterministic agent evals
+against the running product, and LLM-as-judge review — described in the
+[Testing Charter](testing/testing-charter.md). The agent-eval pipeline end to end, including the
+Azure AI Foundry integration, is in [testing/agent-evals.md](testing/agent-evals.md).
 
-Deep Agents is the product lane. Copilot is retained only as a local portability and evaluation lane; it is not a release claim. The single product skill is `engagement-meeting-prep`.
+## Run it locally
 
-## Documentation authority
+Install Python 3.12 or later, `uv`, Node.js and npm, Azure CLI, and a local Cosmos DB emulator. Then:
 
-| Authority | Use it for |
-|---|---|
-| This README | Colleague-facing entry point and routing |
-| [Design](docs/design.md) | High-level MVP product and system boundary |
-| [Requirements](docs/requirements.md) | Release and acceptance intent |
-| [Capability notes](docs/capabilities/) | Current focused boundaries |
-| [Development](docs/development.md) and [deployment](docs/deployment.md) | Operating runbooks |
-| [Evals reference architecture](docs/evals-reference-architecture.md) | Canonical demo/evidence architecture |
-| [Governance](docs/governance/README.md) | Governing lifecycle, engineering, test, and agent rules |
+```bash
+cp .env.example .env
+npm ci
+uv sync
+(cd session-container && uv sync)
+(cd frontend && npm ci)
+uv run dev.py
+```
 
-The compatibility pointers in `docs/` are historical routes, not competing product or release requirements. Source and deterministic checks establish only what they actually inspect. They do not prove a live browser, Entra, Azure, or model interaction.
+Set the local identity, model, and Cosmos values in `.env` before starting. The
+[local development guide](docs/guides/local-development.md) lists the required settings and shows
+how to run an isolated copy.
 
-## Useful links
+## How it works
 
-- [Local development](docs/development.md)
-- [Azure deployment runbook](docs/deployment.md)
-- [Reference eval architecture](docs/evals-reference-architecture.md)
-- [Coding-agent setup](docs/coding-agent-setup.md)
-- [Governance](docs/governance/README.md)
+```text
+Browser -> Next.js frontend -> FastAPI API -> assistant runtime -> Azure OpenAI
+                              |
+                              +-- Cosmos DB
+                              +-- Engagement artifact storage
+```
 
-External distribution, security policy, and sharing approval are human-owned decisions; this repository is documented for internal colleague sharing.
+The API and assistant runtime use shared application services for Engagements and personal work.
+This keeps authorization, validation, and saved results consistent whether an action starts in the
+web application or through the assistant.
+
+## Where to go next
+
+- [Understand the product](docs/product/overview.md)
+- [Read the current architecture](docs/architecture/README.md)
+- [Run it locally](docs/guides/local-development.md)
+- [Demonstrate the main workflow](docs/guides/demo.md)
+- [Contribute](CONTRIBUTING.md)
+- [Deploy an isolated Azure instance](docs/guides/deployment.md)
+- [Browse all documentation](docs/README.md)
+
+CSA Workbench is an internal MVP. It does not claim production readiness, external distribution,
+or a complete project-management and enterprise-search feature set.

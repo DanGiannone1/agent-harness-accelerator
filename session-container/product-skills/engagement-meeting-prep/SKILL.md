@@ -1,6 +1,6 @@
 ---
 name: engagement-meeting-prep
-description: "Prepare a concise, evidence-grounded status-meeting brief for one CSA Workbench Engagement. USE FOR: meeting prep, status-call prep, customer-call prep, or an engagement health review. DO NOT USE FOR: a plain list, direct field update, sharing, creation, or navigation-only request."
+description: "Prepare a concise status-meeting brief using one CSA Workbench Engagement record. USE FOR: meeting prep, status-call prep, customer-call prep, or an engagement health review. DO NOT USE FOR: a plain list, direct field update, sharing, creation, or navigation-only request."
 compatibility:
   product: CSA Workbench
   tools: list_engagements and get_engagement
@@ -24,15 +24,15 @@ review of one Engagement.
 
 ## USE FOR
 
-- “Prep me for my Product Launch status meeting.”
+- “Prep me for my Acme Internal AI Chatbot check-in.”
 - “I have a customer status call soon; give me the Engagement health brief.”
-- “What should I know before the Fabrikam Engagement review?”
+- “What should I know before the Acme Corp Engagement review?”
 
 ## DO NOT USE FOR
 
 - “List my Engagements.”
-- “Set Product Launch to Yellow.”
-- “Open Product Launch.”
+- “Set Acme Internal AI Chatbot to Yellow.”
+- “Open Acme Internal AI Chatbot.”
 - create, share, or direct field-update requests.
 
 1. Resolve the Engagement from authorized data. If the user supplied a stable ID, use it. Otherwise,

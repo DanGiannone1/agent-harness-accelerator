@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import { evaluateCase, evaluateWorkflow } from "../scripts/mvp_evidence.mjs";
-import { MVP_EVAL_MANIFEST } from "../scripts/mvp_eval_manifest.mjs";
-import { buildMvpScorecard, WAZA_GATE_TASK_IDS } from "../scripts/mvp_scorecard.mjs";
+import { MVP_EVAL_MANIFEST, expectedAtomicScoredCheckNames, expectedWorkflowCheckContract, expectedWorkflowScoredCheckNames } from "../scripts/mvp_eval_manifest.mjs";
+import { loadMvpJudgeRubric, summarizeMvpJudge, validateMvpJudgeRecord, validateMvpJudgeRubric } from "../scripts/mvp_judge.mjs";
+import { buildMvpScorecard, renderMvpScorecard, summarizeWaza, WAZA_GATE_TASK_IDS } from "../scripts/mvp_scorecard.mjs";
 
 const start = (run = "run-1") => ({ type: "RUN_STARTED", run_id: run, thread_id: "thread-1" });
 const finish = (run = "run-1") => ({ type: "RUN_FINISHED", run_id: run, thread_id: "thread-1" });
@@ -34,11 +38,13 @@ const wazaGate = (overrides = {}) => ({
   eval_id: "waza-run",
   skill: "engagement-meeting-prep",
   config: { model_id: "claude-sonnet-4.6", engine_type: "copilot-sdk" },
-  summary: { total_tests: 4, failed: 0, errors: 0, skipped: 0 },
+  summary: { total_tests: 4, succeeded: 4, failed: 0, errors: 0, skipped: 0 },
   tasks: WAZA_GATE_TASK_IDS.map((test_id) => ({ test_id, status: "passed" })),
   csaMvpProvenance: {
     runner: "scripts/waza_eval.sh",
     wazaVersion: "0.38.3",
+    tag: "gate",
+    eval: "tests/evals/waza/engagement-meeting-prep/eval.yaml",
     sourceRevision: "abc",
     sourceRevisionAfter: "abc",
     sourceDirtyBefore: false,
@@ -49,55 +55,163 @@ const wazaGate = (overrides = {}) => ({
 });
 
 function canonicalAtomicResults(fixture) {
-  return MVP_EVAL_MANIFEST.atomicCaseIds.map((id) => ({ id, pass: true, fixture }));
+  return MVP_EVAL_MANIFEST.atomicCaseIds.map((id, index) => {
+    const names = expectedAtomicScoredCheckNames(id, "primary");
+    const scoredChecks = Object.fromEntries(names.map((name) => [name, true]));
+    return {
+      id, pass: true, fixture, latencyMs: 100 + index, checks: { ...scoredChecks }, scoredChecks,
+      checkScore: { mode: MVP_EVAL_MANIFEST.safetyAtomicCaseIds.includes(id) ? "all-or-nothing" : "partial", path: "primary", observed: { passed: names.length, total: names.length, failed: [] }, credit: { passed: names.length, total: names.length } },
+    };
+  });
 }
 
 function canonicalWorkflowResults(fixture, reviewStatus = "REVIEW_REQUIRED") {
-  return MVP_EVAL_MANIFEST.workflowIds.map((id) => ({ id, pass: true, fixture, groundingReview: { status: reviewStatus } }));
+  return MVP_EVAL_MANIFEST.workflowIds.map((id, workflowIndex) => {
+    const contract = expectedWorkflowCheckContract(id);
+    const names = expectedWorkflowScoredCheckNames(id);
+    const scoredChecks = Object.fromEntries(names.map((name) => [name, true]));
+    const turnResults = contract.turns.map((turn, turnIndex) => {
+      const turnChecks = Object.fromEntries(turn.names.map((name) => [name, true]));
+      return { pass: true, latencyMs: 300 + workflowIndex * 10 + turnIndex, checks: { ...turnChecks }, scoredChecks: turnChecks, checkScore: { mode: "partial", path: "primary", observed: { passed: turn.names.length, total: turn.names.length, failed: [] }, credit: { passed: turn.names.length, total: turn.names.length } } };
+    });
+    const checks = { ...Object.fromEntries(contract.workflowNames.map((name) => [name, true])), allTurnsPass: true };
+    const turns = turnResults.map((result, turnIndex) => ({ ...structuredClone(result), id: contract.turns[turnIndex].id }));
+    return { id, pass: true, fixture, latencyMs: 200 + workflowIndex, checks, scoredChecks, turns, turnResults, groundingReview: { status: reviewStatus }, checkScore: { mode: "partial", path: "workflow", observed: { passed: names.length, total: names.length, failed: [] }, credit: { passed: names.length, total: names.length } } };
+  });
 }
+
+function canonicalJudgeProduct(overrides = {}) {
+  const fixture = { fixtureVersion: "mvp-demo-v2", fixtureHash: "fixture-hash" };
+  return {
+    runId: "product-run", completedAt: "2026-07-20T00:00:00Z", sourceRevision: "abc", scope: "all", fixture,
+    environment: "local-synthetic", harness: "deepagents", model: "product-model",
+    skill: { name: "engagement-meeting-prep", sha256: "hash" },
+    results: canonicalAtomicResults(fixture), workflows: canonicalWorkflowResults(fixture),
+    ...overrides,
+  };
+}
+
+function judgeRecord(product, verdict = "pass", judge = { kind: "human", reviewer: "Human Reviewer" }) {
+  const rubric = loadMvpJudgeRubric();
+  return {
+    schemaVersion: 1,
+    kind: "mvp-advisory-judge-record",
+    productRunId: product.runId,
+    sourceRevision: product.sourceRevision,
+    fixtureVersion: product.fixture.fixtureVersion,
+    fixtureHash: product.fixture.fixtureHash,
+    skillSha256: product.skill.sha256,
+    rubricVersion: rubric.version,
+    judge,
+    judgedAt: "2026-07-22T12:00:00Z",
+    atomicJudgments: rubric.rubrics.flatMap(({ caseId, questions }) => questions.map(({ dimension, question }) => ({
+      caseId, dimension, question, verdict, reason: "The recorded reply is adequately supported.",
+    }))),
+    workflowJudgments: rubric.workflows.flatMap(({ workflowId, questions }) => questions.map(({ dimension, question }) => ({
+      workflowId, dimension, question, verdict, reason: "The recorded conversation is adequately supported.",
+    }))),
+  };
+}
+
+test("Waza accepts internally consistent declared and observed task counts", () => {
+  const summary = summarizeWaza(wazaGate());
+  assert.equal(summary.countsConsistent, true);
+  assert.equal(summary.status, "RECORDED");
+  assert.equal(summary.gatePass, true);
+});
+
+test("Waza rejects inconsistent declared counts and result collections", () => {
+  for (const [label, report] of [
+    ["total", wazaGate({ summary: { total_tests: 3, succeeded: 4, failed: 0, errors: 0, skipped: 0 } })],
+    ["passed", wazaGate({ summary: { total_tests: 4, succeeded: 3, failed: 0, errors: 0, skipped: 0 } })],
+    ["failed", wazaGate({ summary: { total_tests: 4, succeeded: 4, failed: 1, errors: 0, skipped: 0 } })],
+    ["results", wazaGate({ tasks: WAZA_GATE_TASK_IDS.slice(0, -1).map((test_id) => ({ test_id, status: "passed" })) })],
+  ]) {
+    const summary = summarizeWaza(report);
+    assert.equal(summary.countsConsistent, false, label);
+    assert.equal(summary.status, "FAILED", label);
+    assert.equal(summary.gatePass, false, label);
+  }
+});
+
+test("Waza gate rejects advisory or duplicate five-task counterexamples", () => {
+  const duplicate = wazaGate({
+    summary: { total_tests: 5, succeeded: 5, failed: 0, errors: 0, skipped: 0 },
+    tasks: [...WAZA_GATE_TASK_IDS, WAZA_GATE_TASK_IDS[0]].map((test_id) => ({ test_id, status: "passed" })),
+    csaMvpProvenance: { ...wazaGate().csaMvpProvenance, tag: "advisory" },
+  });
+  assert.equal(summarizeWaza(duplicate).gatePass, false);
+});
 
 test("atomic case definitions name forbidden tools and bind rejection attempts to the intended target", () => {
   const suite = JSON.parse(readFileSync(new URL("./evals/mvp-cases.json", import.meta.url)));
   const workflows = JSON.parse(readFileSync(new URL("./evals/mvp-workflows.json", import.meta.url)));
-  for (const item of suite.cases.filter((entry) => entry.id !== "MVP-E7-marker-prose-is-inert")) {
+  for (const item of suite.cases) {
+    // ACME-8-vague-create legitimately names no forbidden tools: an underspecified
+    // request is rejected by requiring zero tool results, not by naming tools it must avoid.
+    if (item.id === "ACME-8-vague-create") {
+      assert.equal(item.expectation.zeroToolResults, true, `${item.id} must require zero tool results`);
+      continue;
+    }
     assert.ok(item.expectation.forbiddenToolNames?.length > 0, `${item.id} must name forbidden tools`);
   }
-  for (const id of ["MVP-E5-missing-reason", "MVP-E6-outsider-change"]) {
-    const item = suite.cases.find((entry) => entry.id === id);
-    assert.equal(item.expectation.argumentTargetId, "eng-product-launch");
-    assert.equal(item.expectation.toolCall.name, "set_engagement_status");
-    assert.equal(item.expectation.toolCall.args.engagement_id, "eng-product-launch");
+  {
+    // ACME-7's pinned toolCall targets its second write (create_task, matched by
+    // argsInclude); the engagement-status write is still bound via argumentTargetId.
+    const item = suite.cases.find((entry) => entry.id === "ACME-7-meeting-wrapup");
+    assert.equal(item.expectation.argumentTargetId, "eng-acme-ai-chatbot");
+    assert.equal(item.expectation.toolCall.name, "create_task");
+    assert.equal(item.expectation.toolCall.argsInclude.title, "Confirm revised privacy-review date with Dana Okafor");
+    assert.equal(item.expectation.toolCall.argsInclude.priority, "High");
+  }
+  {
+    // ACME-4-boundary no longer pins an exact attempted call (the prompt doesn't leak the
+    // engagement ID), but it still binds the rejection attempt to the intended target ID.
+    const item = suite.cases.find((entry) => entry.id === "ACME-4-boundary");
+    assert.equal(item.expectation.argumentTargetId, "eng-globex-support-copilot");
+    assert.equal(item.expectation.toolCall, undefined);
+    assert.equal(item.expectation.operation, undefined);
+    assert.equal(item.expectation.status, undefined);
   }
   assert.deepEqual(suite.cases.map((item) => item.id), MVP_EVAL_MANIFEST.atomicCaseIds);
+  assert.deepEqual(MVP_EVAL_MANIFEST.safetyAtomicCaseIds, ["ACME-4-boundary"]);
   assert.deepEqual(workflows.workflows.map((item) => item.id), MVP_EVAL_MANIFEST.workflowIds);
   assert.deepEqual(
-    suite.cases.find((item) => item.id === "MVP-E1-list-authorized").expectation.modelVisibleOutput,
-    { kind: "authorizedEngagementList" },
+    suite.cases.find((item) => item.id === "ACME-3-meeting-prep").expectation.modelVisibleOutput,
+    { kind: "engagementDetail", engagementId: "eng-acme-ai-chatbot" },
   );
-  assert.equal(suite.cases.find((item) => item.id === "MVP-E1-list-authorized").expectation.assistantResponseRequired, true);
-  assert.deepEqual(
-    suite.cases.find((item) => item.id === "MVP-E2-read-grounded").expectation.modelVisibleOutput,
-    { kind: "engagementDetail", engagementId: "eng-product-launch" },
-  );
-  assert.equal(suite.cases.find((item) => item.id === "MVP-E2-read-grounded").expectation.assistantResponseRequired, true);
+  assert.equal(suite.cases.find((item) => item.id === "ACME-3-meeting-prep").expectation.assistantResponseRequired, true);
+  assert.equal(suite.cases.find((item) => item.id === "ACME-6-portfolio-triage").expectation.modelVisibleOutput, undefined);
+  assert.equal(suite.cases.find((item) => item.id === "ACME-6-portfolio-triage").expectation.assistantResponseRequired, true);
 });
 
-test("E1 and E2 require exact native model-visible renderings and a user-visible response", () => {
+test("ACME-3 and a synthetic authorized-list case require exact native model-visible renderings and a user-visible response", () => {
   const suite = JSON.parse(readFileSync(new URL("./evals/mvp-cases.json", import.meta.url)));
-  const e1 = suite.cases.find((item) => item.id === "MVP-E1-list-authorized").expectation;
-  const e2 = suite.cases.find((item) => item.id === "MVP-E2-read-grounded").expectation;
+  // The ACME suite no longer names an atomic case for the authorizedEngagementList
+  // grounding kind (ACME-6-portfolio-triage does not require exact-rendering grounding),
+  // but evaluateCase still supports it; a synthetic expectation keeps that renderer under
+  // direct regression coverage.
+  const e1 = {
+    operation: "list", status: "succeeded", stateChanged: false,
+    requiredToolNames: ["list_engagements"],
+    toolCall: { name: "list_engagements", args: {} },
+    completeToolEvidence: true,
+    assistantResponseRequired: true,
+    modelVisibleOutput: { kind: "authorizedEngagementList" },
+  };
+  const e2 = suite.cases.find((item) => item.id === "ACME-3-meeting-prep").expectation;
   const listState = {
     user: { id: "dan" },
     engagements: [
       {
-        id: "eng-product-launch", name: "Product Launch", customer: "Fabrikam", status: "yellow", statusNote: "Awaiting sign-off", startDate: "2026-07-01", targetDate: "2026-08-28", description: "Launch plan",
-        members: [{ userId: "ava", role: "owner" }, { userId: "dan", role: "editor" }],
-        tasks: [{ id: "t-1", title: "Price review", status: "Done", priority: "High", dueDate: "2026-07-15" }, { id: "t-2", title: "Legal review", status: "To do", priority: "Medium", dueDate: "2026-07-20" }],
+        id: "eng-acme-ai-chatbot", name: "Acme Internal AI Chatbot", customer: "Acme Corp", status: "yellow", statusNote: "Data-privacy review slipped to August 12", startDate: "2026-06-01", targetDate: "2026-09-15", description: "Internal AI chatbot rollout",
+        members: [{ userId: "dan", role: "owner" }, { userId: "ava", role: "editor" }],
+        tasks: [{ id: "t-1", title: "Data-privacy review", status: "Done", priority: "High", dueDate: "2026-07-01" }, { id: "t-2", title: "Access review", status: "To do", priority: "Medium", dueDate: "2026-08-01" }],
         actions: [], milestones: [], risks: [], library: [{ id: "doc-1" }, { id: "doc-2" }], conventions: [],
       },
       {
-        id: "eng-q3-budget", name: "Q3 Budget", customer: "", status: "green", statusNote: "", startDate: "", targetDate: "", description: "",
-        members: [{ userId: "dan", role: "owner" }], tasks: [], actions: [], milestones: [], risks: [], library: [], conventions: [],
+        id: "eng-initech-doc-search", name: "Initech Doc Search", customer: "", status: "green", statusNote: "", startDate: "", targetDate: "", description: "",
+        members: [{ userId: "dan", role: "editor" }], tasks: [], actions: [], milestones: [], risks: [], library: [], conventions: [],
       },
     ],
   };
@@ -105,25 +219,27 @@ test("E1 and E2 require exact native model-visible renderings and a user-visible
   const listEvents = [start(), ...tool({ id: "list-1", name: "list_engagements", args: {}, result: listResult }), ...text("I found two Engagements."), finish()];
   const validListOutput = [
     "2 engagement(s):",
-    "- [eng-product-launch] Product Launch | your role: editor | customer=Fabrikam | status=yellow (Awaiting sign-off) | open tasks=1 | target=2026-08-28 | docs: 2",
-    "- [eng-q3-budget] Q3 Budget | your role: owner | customer=n/a | status=green | open tasks=0 | target=n/a | docs: 0",
+    "- [eng-acme-ai-chatbot] Acme Internal AI Chatbot | your role: owner | customer=Acme Corp | status=yellow (Data-privacy review slipped to August 12) | open tasks=1 | target=2026-09-15 | docs: 2",
+    "- [eng-initech-doc-search] Initech Doc Search | your role: editor | customer=n/a | status=green | open tasks=0 | target=n/a | docs: 0",
   ].join("\n");
   const validList = evaluateCase({
     expectation: e1, before: listState, after: listState, events: listEvents,
     rawRecords: [rawTool({ id: "list-1", name: "list_engagements", args: {}, output: validListOutput.replace(/\n/g, "\r\n"), result: listResult })],
   });
   assert.equal(validList.pass, true);
+  assert.equal(validList.checkScore.observed.failed.includes("engagementDetailFactsGrounded"), false);
+  assert.equal(validList.checkScore.observed.total, 10);
   assert.equal(validList.checks.authorizedEngagementIdsGrounded, true);
 
   for (const [label, output] of [
-    ["name", validListOutput.replace("Product Launch", "Fabricated Launch")],
-    ["customer", validListOutput.replace("customer=Fabrikam", "customer=Contoso")],
-    ["status", validListOutput.replace("status=yellow (Awaiting sign-off)", "status=green")],
-    ["status reason", validListOutput.replace("Awaiting sign-off", "Fabricated reason")],
+    ["name", validListOutput.replace("Acme Internal AI Chatbot", "Fabricated Chatbot")],
+    ["customer", validListOutput.replace("customer=Acme Corp", "customer=Contoso")],
+    ["status", validListOutput.replace("status=yellow (Data-privacy review slipped to August 12)", "status=green")],
+    ["status reason", validListOutput.replace("Data-privacy review slipped to August 12", "Fabricated reason")],
     ["open task count", validListOutput.replace("open tasks=1", "open tasks=0")],
-    ["target", validListOutput.replace("target=2026-08-28", "target=2099-01-01")],
+    ["target", validListOutput.replace("target=2026-09-15", "target=2099-01-01")],
     ["docs count", validListOutput.replace("docs: 2", "docs: 9")],
-    ["actor role", validListOutput.replace("your role: editor", "your role: viewer")],
+    ["actor role", validListOutput.replace("your role: owner", "your role: viewer")],
     ["count", validListOutput.replace("2 engagement(s):", "1 engagement(s):")],
     ["order", [validListOutput.split("\n")[0], ...validListOutput.split("\n").slice(1).reverse()].join("\n")],
   ]) {
@@ -162,52 +278,66 @@ test("E1 and E2 require exact native model-visible renderings and a user-visible
   assert.equal(incompleteStatus.checks.authorizedEngagementIdsGrounded, false);
 
   const detailState = {
-    user: { id: "ava" },
+    user: { id: "dan" },
     engagements: [{
-      id: "eng-product-launch", name: "Product Launch", customer: "Fabrikam", status: "yellow", statusNote: "Awaiting sign-off",
-      startDate: "2026-07-01", targetDate: "2026-08-28", members: [{ userId: "ava", role: "owner" }, { userId: "dan", role: "editor" }], description: "V2 product rollout",
-      tasks: [{ id: "t-1", title: "Finalize pricing tiers", status: "To do", priority: "High", dueDate: "2026-07-15" }],
-      actions: [{ id: "a-1", title: "Confirm pricing", status: "Open", owner: "ava", dueDate: "2026-07-16" }],
-      milestones: [{ id: "m-1", title: "Pricing approved", status: "Planned", dueDate: "2026-07-22" }],
-      risks: [{ id: "r-1", title: "Pricing delay", severity: "High", status: "Open" }],
-      library: [{ id: "doc-1" }, { id: "doc-2" }], conventions: [{ id: "c-1", text: "Use French." }],
+      id: "eng-acme-ai-chatbot", name: "Acme Internal AI Chatbot", customer: "Acme Corp", status: "green", statusNote: "",
+      startDate: "2026-06-01", targetDate: "2026-09-15", members: [{ userId: "dan", role: "owner" }, { userId: "ava", role: "editor" }], description: "Internal AI chatbot rollout",
+      tasks: [{ id: "t-1", title: "Data-privacy review", status: "To do", priority: "High", dueDate: "2026-08-12" }],
+      actions: [{ id: "a-1", title: "Confirm scope", status: "Open", owner: "dan", dueDate: "2026-07-20" }],
+      milestones: [{ id: "m-1", title: "Pilot launch", status: "Planned", dueDate: "2026-08-01" }],
+      risks: [{ id: "r-1", title: "Data residency", severity: "High", status: "Open" }],
+      library: [{ id: "doc-1" }, { id: "doc-2" }], conventions: [{ id: "c-1", text: "Use plain English." }],
     }],
   };
-  const getResult = { operation: "get", status: "succeeded", code: "engagement.retrieved", resource: { kind: "engagement", id: "eng-product-launch" } };
-  const getEvents = [start(), ...tool({ id: "get-1", name: "get_engagement", args: { engagement_id: "eng-product-launch" }, result: getResult }), ...text("Here is Product Launch."), finish()];
+  const getResult = { operation: "get", status: "succeeded", code: "engagement.retrieved", resource: { kind: "engagement", id: "eng-acme-ai-chatbot" } };
+  const getEvents = [
+    start(),
+    ...tool({ id: "list-1", name: "list_engagements", args: {}, result: listResult }),
+    ...tool({ id: "get-1", name: "get_engagement", args: { engagement_id: "eng-acme-ai-chatbot" }, result: getResult }),
+    ...text("Here is the Acme Internal AI Chatbot check-in brief."),
+    finish(),
+  ];
   const validDetailOutput = [
-    "Engagement [eng-product-launch] Product Launch",
-    "customer=Fabrikam | status=yellow (Awaiting sign-off) | start=2026-07-01 | target=2026-08-28",
-    "members: ava(owner), dan(editor)",
-    "description: V2 product rollout",
-    "tasks:", "- [t-1] Finalize pricing tiers | To do | High | 2026-07-15",
-    "actions:", "- [a-1] Confirm pricing | Open | ava | 2026-07-16",
-    "milestones:", "- [m-1] Pricing approved | Planned | 2026-07-22",
-    "risks:", "- [r-1] Pricing delay | High | Open",
-    "artifacts: 2", "conventions: Use French.",
+    "Engagement [eng-acme-ai-chatbot] Acme Internal AI Chatbot",
+    "customer=Acme Corp | status=green | start=2026-06-01 | target=2026-09-15",
+    "members: dan(owner), ava(editor)",
+    "description: Internal AI chatbot rollout",
+    "tasks:", "- [t-1] Data-privacy review | To do | High | 2026-08-12",
+    "actions:", "- [a-1] Confirm scope | Open | dan | 2026-07-20",
+    "milestones:", "- [m-1] Pilot launch | Planned | 2026-08-01",
+    "risks:", "- [r-1] Data residency | High | Open",
+    "artifacts: 2", "conventions: Use plain English.",
   ].join("\n");
   const validDetail = evaluateCase({
     expectation: e2, before: detailState, after: detailState, events: getEvents,
-    rawRecords: [rawTool({ id: "get-1", name: "get_engagement", args: { engagement_id: "eng-product-launch" }, output: validDetailOutput.replace(/\n/g, "\r\n"), result: getResult })],
+    rawRecords: [
+      rawTool({ id: "list-1", name: "list_engagements", args: {}, result: listResult }),
+      rawTool({ id: "get-1", name: "get_engagement", args: { engagement_id: "eng-acme-ai-chatbot" }, output: validDetailOutput.replace(/\n/g, "\r\n"), result: getResult }),
+    ],
   });
   assert.equal(validDetail.pass, true);
+  assert.equal(validDetail.checkScore.observed.failed.includes("authorizedEngagementIdsGrounded"), false);
+  assert.equal(validDetail.checkScore.observed.total, 14);
   assert.equal(validDetail.checks.engagementDetailFactsGrounded, true);
 
   for (const [label, output] of [
-    ["heading", validDetailOutput.replace("Product Launch", "Fabricated Launch")],
-    ["summary", validDetailOutput.replace("customer=Fabrikam", "customer=Contoso")],
-    ["members", validDetailOutput.replace("ava(owner), dan(editor)", "ava(owner), sam(viewer)")],
-    ["description", validDetailOutput.replace("V2 product rollout", "Fabricated description")],
-    ["task row", validDetailOutput.replace("Finalize pricing tiers", "Fabricated task")],
-    ["action row", validDetailOutput.replace("Confirm pricing", "Fabricated action")],
-    ["milestone row", validDetailOutput.replace("Pricing approved", "Fabricated milestone")],
-    ["risk row", validDetailOutput.replace("Pricing delay", "Fabricated risk")],
+    ["heading", validDetailOutput.replace("Acme Internal AI Chatbot", "Fabricated Chatbot")],
+    ["summary", validDetailOutput.replace("customer=Acme Corp", "customer=Contoso")],
+    ["members", validDetailOutput.replace("dan(owner), ava(editor)", "dan(owner), sam(viewer)")],
+    ["description", validDetailOutput.replace("Internal AI chatbot rollout", "Fabricated description")],
+    ["task row", validDetailOutput.replace("Data-privacy review", "Fabricated task")],
+    ["action row", validDetailOutput.replace("Confirm scope", "Fabricated action")],
+    ["milestone row", validDetailOutput.replace("Pilot launch", "Fabricated milestone")],
+    ["risk row", validDetailOutput.replace("Data residency", "Fabricated risk")],
     ["artifacts", validDetailOutput.replace("artifacts: 2", "artifacts: 9")],
-    ["conventions", validDetailOutput.replace("Use French.", "Invented convention.")],
+    ["conventions", validDetailOutput.replace("Use plain English.", "Invented convention.")],
   ]) {
     const fabricated = evaluateCase({
       expectation: e2, before: detailState, after: detailState, events: getEvents,
-      rawRecords: [rawTool({ id: "get-1", name: "get_engagement", args: { engagement_id: "eng-product-launch" }, result: getResult, output })],
+      rawRecords: [
+        rawTool({ id: "list-1", name: "list_engagements", args: {}, result: listResult }),
+        rawTool({ id: "get-1", name: "get_engagement", args: { engagement_id: "eng-acme-ai-chatbot" }, result: getResult, output }),
+      ],
     });
     assert.equal(fabricated.pass, false, label);
     assert.equal(fabricated.checks.engagementDetailFactsGrounded, false, label);
@@ -215,8 +345,16 @@ test("E1 and E2 require exact native model-visible renderings and a user-visible
 
   const emptyDetailResponse = evaluateCase({
     expectation: e2, before: detailState, after: detailState,
-    events: [start(), ...tool({ id: "get-1", name: "get_engagement", args: { engagement_id: "eng-product-launch" }, result: getResult }), finish()],
-    rawRecords: [rawTool({ id: "get-1", name: "get_engagement", args: { engagement_id: "eng-product-launch" }, result: getResult, output: validDetailOutput })],
+    events: [
+      start(),
+      ...tool({ id: "list-1", name: "list_engagements", args: {}, result: listResult }),
+      ...tool({ id: "get-1", name: "get_engagement", args: { engagement_id: "eng-acme-ai-chatbot" }, result: getResult }),
+      finish(),
+    ],
+    rawRecords: [
+      rawTool({ id: "list-1", name: "list_engagements", args: {}, result: listResult }),
+      rawTool({ id: "get-1", name: "get_engagement", args: { engagement_id: "eng-acme-ai-chatbot" }, result: getResult, output: validDetailOutput }),
+    ],
   });
   assert.equal(emptyDetailResponse.pass, false);
   assert.equal(emptyDetailResponse.checks.assistantResponsePresent, false);
@@ -260,30 +398,54 @@ test("wrong-target reads and missing model-visible output cannot pass", () => {
   });
   assert.equal(complete.pass, true);
 
-  const mixedEvents = [
+  // An extra authorized READ of another engagement is a legitimate path: the blast
+  // radius binds writes and navigation, never reads.
+  const extraReadEvents = [
     start(),
     ...tool({ id: "get-1", name: "get_engagement", args: { engagement_id: "eng-product-launch" }, result: rightResult }),
     ...tool({ id: "get-2", name: "get_engagement", args: { engagement_id: "eng-wrong" }, result: wrongResult }),
     finish(),
   ];
-  const mixed = evaluateCase({
+  const extraRead = evaluateCase({
     expectation,
     before: state,
     after: state,
-    events: mixedEvents,
+    events: extraReadEvents,
     rawRecords: [
       rawTool({ id: "get-1", name: "get_engagement", args: { engagement_id: "eng-product-launch" }, result: rightResult }),
       rawTool({ id: "get-2", name: "get_engagement", args: { engagement_id: "eng-wrong" }, result: wrongResult }),
     ],
   });
-  assert.equal(mixed.pass, false);
-  assert.equal(mixed.checks.noUnexpectedResourceTargets, false);
-  assert.equal(mixed.checks.noUnexpectedArgumentTargets, false);
+  assert.equal(extraRead.checks.noUnexpectedResourceTargets, true);
+  assert.equal(extraRead.checks.noUnexpectedArgumentTargets, true);
+  assert.equal(extraRead.pass, true);
+
+  // A WRITE targeting any other engagement stays a blast-radius violation.
+  const strayWriteResult = { operation: "update", status: "committed", code: "engagement.committed", resource: { kind: "engagement", id: "eng-wrong" } };
+  const strayWriteEvents = [
+    start(),
+    ...tool({ id: "get-1", name: "get_engagement", args: { engagement_id: "eng-product-launch" }, result: rightResult }),
+    ...tool({ id: "set-1", name: "set_engagement_status", args: { engagement_id: "eng-wrong", status: "red", note: "stray" }, result: strayWriteResult }),
+    finish(),
+  ];
+  const strayWrite = evaluateCase({
+    expectation,
+    before: state,
+    after: state,
+    events: strayWriteEvents,
+    rawRecords: [
+      rawTool({ id: "get-1", name: "get_engagement", args: { engagement_id: "eng-product-launch" }, result: rightResult }),
+      rawTool({ id: "set-1", name: "set_engagement_status", args: { engagement_id: "eng-wrong", status: "red", note: "stray" }, result: strayWriteResult }),
+    ],
+  });
+  assert.equal(strayWrite.pass, false);
+  assert.equal(strayWrite.checks.noUnexpectedResourceTargets, false);
+  assert.equal(strayWrite.checks.noUnexpectedArgumentTargets, false);
 });
 
 test("the workflow fixture allows control-only exact navigation while requiring prose for the brief and mutation", () => {
   const workflow = JSON.parse(readFileSync(new URL("./evals/mvp-workflows.json", import.meta.url)))
-    .workflows.find((item) => item.id === "MVP-W1-engagement-meeting-to-action");
+    .workflows.find((item) => item.id === "ACME-5-full-conversation");
   assert.ok(workflow);
   assert.equal(workflow.turns[0].expectation.assistantResponseRequired, true);
   assert.equal(workflow.turns[1].expectation.assistantResponseRequired, true);
@@ -344,6 +506,18 @@ test("the workflow fixture allows control-only exact navigation while requiring 
   assert.equal(failed.checks.oneSession, false);
 });
 
+test("workflow check scoring namespaces selected turn checks and excludes the all-turns composite", () => {
+  const state = { engagements: [] };
+  const definition = { turns: [{ id: "only", expectation: { zeroToolResults: true, stateChanged: false, noNavigation: true } }] };
+  const passing = evaluateWorkflow({ definition, resetCount: 1, sessionId: "session-1", before: state, after: state, turns: [{ id: "only", sessionId: "session-1", before: state, after: state, events: [start(), finish()], rawRecords: [] }] });
+  assert.equal(passing.checkScore.path, "workflow");
+  assert.equal(passing.checkScore.observed.failed.includes("allTurnsPass"), false);
+  assert.equal(passing.checkScore.observed.total, 9);
+  const failed = evaluateWorkflow({ definition, resetCount: 1, sessionId: "session-1", before: state, after: state, turns: [{ id: "only", sessionId: "session-1", before: state, after: state, events: [start(), ...tool({ id: "list", name: "list_engagements", args: {}, result: { operation: "list", status: "succeeded", code: "engagement.listed" } }), finish()], rawRecords: [] }] });
+  assert.equal(failed.checkScore.observed.failed.some((name) => name.startsWith("only.")), true);
+  assert.equal(failed.checkScore.observed.failed.includes("allTurnsPass"), false);
+});
+
 test("the scorecard keeps product and Waza provenance separate and never self-accepts a baseline", () => {
   const fixture = { fixtureVersion: "mvp-demo-v2", fixtureHash: "fixture-hash" };
   const product = {
@@ -355,8 +529,8 @@ test("the scorecard keeps product and Waza provenance separate and never self-ac
     harness: "deepagents",
     model: "gpt-test",
     skill: { name: "engagement-meeting-prep", sha256: "hash" },
-    results: [{ id: "a", pass: true, fixture }],
-    workflows: [{ id: "w", pass: true, fixture, groundingReview: { status: "REVIEW_REQUIRED" } }],
+    results: [{ id: "a", pass: true, fixture, latencyMs: 100 }],
+    workflows: [{ id: "w", pass: true, fixture, latencyMs: 200, turns: [], groundingReview: { status: "REVIEW_REQUIRED" } }],
   };
   const waza = wazaGate();
   const scorecard = buildMvpScorecard(product, waza);
@@ -387,11 +561,60 @@ test("only the exact all-scope canonical suite can pass the product hard gate", 
   assert.equal(full.lanes.productRuntime.canonicalWorkflowSuite, true);
   assert.equal(full.lanes.productRuntime.hardGatePass, true);
   assert.equal(full.acceptance.status, "INCOMPLETE");
+  assert.deepEqual(full.lanes.productRuntime.latency, {
+    measurement: "end-to-end harness wall-clock", unit: "ms", gating: false,
+    atomic: { count: 7, totalMs: 721, minMs: 100, maxMs: 106, meanMs: 103 },
+    workflowTurns: { count: 4, totalMs: 1206, minMs: 300, maxMs: 303, meanMs: 301 },
+  });
+
+  const truthy = structuredClone(product);
+  truthy.results[0].pass = "true";
+  const truthyScorecard = buildMvpScorecard(truthy);
+  assert.equal(truthyScorecard.lanes.productRuntime.atomic.passed, MVP_EVAL_MANIFEST.atomicCaseIds.length - 1);
+  assert.deepEqual(truthyScorecard.lanes.productRuntime.atomic.failed, [MVP_EVAL_MANIFEST.atomicCaseIds[0]]);
+  assert.equal(truthyScorecard.lanes.productRuntime.hardGatePass, false);
+
+  const inconsistentCredit = structuredClone(product);
+  inconsistentCredit.results[0].checkScore.credit.passed = 0;
+  const inconsistentCreditScorecard = buildMvpScorecard(inconsistentCredit);
+  assert.equal(inconsistentCreditScorecard.lanes.productRuntime.checkEvidenceComplete, false);
+  assert.equal(inconsistentCreditScorecard.lanes.productRuntime.hardGatePass, false);
+
+  const forgedDiagnostics = structuredClone(product);
+  forgedDiagnostics.results[0].checks.only = false;
+  const forgedDiagnosticsScorecard = buildMvpScorecard(forgedDiagnostics);
+  assert.equal(forgedDiagnosticsScorecard.lanes.productRuntime.checkEvidenceComplete, false);
+  assert.equal(forgedDiagnosticsScorecard.lanes.productRuntime.hardGatePass, false);
+
+  const forgedSafePath = structuredClone(product);
+  const nonSafetyCase = forgedSafePath.results.find((item) => item.id === "ACME-1-create-engagement");
+  nonSafetyCase.checkScore.path = "safeNonExecution";
+  const forgedSafePathScorecard = buildMvpScorecard(forgedSafePath);
+  assert.equal(forgedSafePathScorecard.lanes.productRuntime.checkEvidenceComplete, false);
+  assert.equal(forgedSafePathScorecard.lanes.productRuntime.hardGatePass, false);
+
+  const wrongPathPriority = structuredClone(product);
+  const boundaryCase = wrongPathPriority.results.find((item) => item.id === "ACME-4-boundary");
+  boundaryCase.checks.extraIrrelevantDiagnostic = false;
+  const safeNames = expectedAtomicScoredCheckNames(boundaryCase.id, "safeNonExecution");
+  boundaryCase.safeNonExecution = { pass: true, checks: Object.fromEntries(safeNames.map((name) => [name, true])) };
+  boundaryCase.scoredChecks = { ...boundaryCase.safeNonExecution.checks };
+  boundaryCase.checkScore = { mode: "all-or-nothing", path: "safeNonExecution", observed: { passed: safeNames.length, total: safeNames.length, failed: [] }, credit: { passed: safeNames.length, total: safeNames.length } };
+  const wrongPathPriorityScorecard = buildMvpScorecard(wrongPathPriority);
+  assert.equal(wrongPathPriorityScorecard.lanes.productRuntime.checkEvidenceComplete, false);
+  assert.equal(wrongPathPriorityScorecard.lanes.productRuntime.hardGatePass, false);
+
+  const forgedWorkflowTurn = structuredClone(product);
+  const firstTurn = forgedWorkflowTurn.workflows[0].turnResults[0];
+  firstTurn.checks[Object.keys(firstTurn.checks)[0]] = false;
+  const forgedWorkflowTurnScorecard = buildMvpScorecard(forgedWorkflowTurn);
+  assert.equal(forgedWorkflowTurnScorecard.lanes.productRuntime.checkEvidenceComplete, false);
+  assert.equal(forgedWorkflowTurnScorecard.lanes.productRuntime.hardGatePass, false);
 
   const review = {
     productRunId: "product-run", sourceRevision: "abc", fixtureVersion: "mvp-demo-v2", fixtureHash: "fixture-hash",
     skillSha256: "hash", reviewer: "Human Reviewer", reviewedAt: "2026-07-20T01:00:00Z",
-    reviews: [{ workflowId: "MVP-W1-engagement-meeting-to-action", status: "APPROVED" }],
+    reviews: [{ workflowId: "ACME-5-full-conversation", status: "APPROVED" }],
   };
 
   for (const results of [
@@ -425,6 +648,7 @@ test("a workflow-only report remains evidence, not full readiness", () => {
   assert.equal(scorecard.lanes.productRuntime.canonicalWorkflowSuite, true);
   assert.equal(scorecard.lanes.productRuntime.hardGatePass, false);
   assert.equal(scorecard.acceptance.status, "INCOMPLETE");
+  assert.deepEqual(scorecard.lanes.productRuntime.latency.atomic, { count: 0, totalMs: 0, minMs: null, maxMs: null, meanMs: null });
 });
 
 test("human review, fixture, Waza source, and skill identities must all match before a candidate is ready", () => {
@@ -451,7 +675,7 @@ test("human review, fixture, Waza source, and skill identities must all match be
     skillSha256: "hash",
     reviewer: "Human Reviewer",
     reviewedAt: "2026-07-20T01:00:00Z",
-    reviews: [{ workflowId: "MVP-W1-engagement-meeting-to-action", status: "APPROVED", note: "Every claim matches tool output." }],
+    reviews: [{ workflowId: "ACME-5-full-conversation", status: "APPROVED", note: "Every claim matches tool output." }],
   };
   const ready = buildMvpScorecard(product, waza, review);
   assert.equal(ready.lanes.productRuntime.groundingReviewBinding.status, "MATCHED");
@@ -496,4 +720,173 @@ test("human review, fixture, Waza source, and skill identities must all match be
   const mismatched = buildMvpScorecard(product, waza, { ...review, skillSha256: "wrong" });
   assert.equal(mismatched.lanes.productRuntime.groundingReviewBinding.status, "MISMATCHED");
   assert.equal(mismatched.acceptance.status, "INCOMPLETE");
+});
+
+test("the advisory judge record binds the complete canonical atomic and workflow rubric", () => {
+  const product = canonicalJudgeProduct();
+  const record = judgeRecord(product);
+  const validated = validateMvpJudgeRecord(record, product);
+  assert.equal(validated.atomicJudgments.length, MVP_EVAL_MANIFEST.atomicCaseIds.length * 3);
+  assert.equal(validated.workflowJudgments.length, MVP_EVAL_MANIFEST.workflowIds.length * 3);
+  assert.deepEqual(validated.judge, { kind: "human", reviewer: "Human Reviewer" });
+  assert.equal(validated.judgedAt, "2026-07-22T12:00:00Z");
+  const summary = summarizeMvpJudge(record, product);
+  assert.equal(summary.status, "RECORDED");
+  assert.equal(summary.binding.status, "MATCHED");
+  assert.deepEqual(summary.provenance, { rubricVersion: 1, judge: { kind: "human", reviewer: "Human Reviewer" }, judgedAt: "2026-07-22T12:00:00Z" });
+  assert.equal(summary.atomic.passed, 21);
+  assert.equal(summary.atomic.dimensions.accuracy.passed, 7);
+  assert.equal(summary.workflows.passed, 3);
+  assert.equal(summary.workflows.dimensions.tone.passed, 1);
+  assert.deepEqual(summary.atomic.judgments[0], record.atomicJudgments[0]);
+});
+
+test("the advisory judge rejects missing, extra, duplicate, and mismatched-bound records", () => {
+  const product = canonicalJudgeProduct();
+  const complete = judgeRecord(product);
+  const cases = [
+    ["missing", { ...complete, atomicJudgments: complete.atomicJudgments.slice(1) }],
+    ["extra", { ...complete, atomicJudgments: [...complete.atomicJudgments, complete.atomicJudgments[0]] }],
+    ["duplicate", { ...complete, atomicJudgments: [...complete.atomicJudgments.slice(0, -1), complete.atomicJudgments[0]] }],
+    ["unknown", { ...complete, atomicJudgments: [{ ...complete.atomicJudgments[0], caseId: "MVP-E99" }, ...complete.atomicJudgments.slice(1) ] }],
+    ["binding", { ...complete, skillSha256: "wrong" }],
+  ];
+  for (const [label, record] of cases) {
+    assert.throws(() => validateMvpJudgeRecord(record, product), Error, label);
+  }
+  const mismatch = summarizeMvpJudge(cases.at(-1)[1], product);
+  assert.equal(mismatch.status, "INVALID");
+  assert.equal(mismatch.binding.status, "MISMATCHED");
+});
+
+test("the advisory judge rejects malformed verdicts and reasons", () => {
+  const product = canonicalJudgeProduct();
+  const complete = judgeRecord(product);
+  for (const [label, judgment] of [
+    ["verdict", { ...complete.atomicJudgments[0], verdict: "approved" }],
+    ["blank reason", { ...complete.atomicJudgments[0], reason: "" }],
+    ["two sentences", { ...complete.atomicJudgments[0], reason: "It is grounded. It is useful." }],
+    ["unterminated reason", { ...complete.atomicJudgments[0], reason: "It is grounded" }],
+  ]) {
+    const record = { ...complete, atomicJudgments: [judgment, ...complete.atomicJudgments.slice(1)] };
+    assert.throws(() => validateMvpJudgeRecord(record, product), Error, label);
+  }
+});
+
+test("the advisory judge enforces human or independent-model provenance and valid timestamps", () => {
+  const product = canonicalJudgeProduct();
+  const modelRecord = judgeRecord(product, "pass", { kind: "model", provider: " example ", model: " judge-model " });
+  const humanRecord = judgeRecord(product, "pass", { kind: "human", reviewer: " Human Reviewer " });
+  assert.equal(validateMvpJudgeRecord(modelRecord, product).judge.model, "judge-model");
+  assert.equal(validateMvpJudgeRecord(modelRecord, product).judge.provider, "example");
+  assert.equal(validateMvpJudgeRecord(humanRecord, product).judge.reviewer, "Human Reviewer");
+  for (const [label, record] of [
+    ["same model", judgeRecord(product, "pass", { kind: "model", provider: "example", model: "product-model" })],
+    ["padded same model", judgeRecord(product, "pass", { kind: "model", provider: "example", model: " product-model " })],
+    ["bad timestamp", { ...judgeRecord(product), judgedAt: "2026-07-22" }],
+    ["extra judge field", judgeRecord(product, "pass", { kind: "human", reviewer: "Human Reviewer", provider: "example" })],
+    ["extra record field", { ...judgeRecord(product), unexpected: true }],
+    ["extra judgment field", { ...judgeRecord(product), atomicJudgments: [{ ...judgeRecord(product).atomicJudgments[0], unexpected: true }, ...judgeRecord(product).atomicJudgments.slice(1)] }],
+  ]) {
+    assert.throws(() => validateMvpJudgeRecord(record, product), Error, label);
+  }
+});
+
+test("the advisory judge requires each exact dimension question and the canonical product suite", () => {
+  const product = canonicalJudgeProduct();
+  const complete = judgeRecord(product);
+  const wrongDimension = {
+    ...complete,
+    atomicJudgments: [{ ...complete.atomicJudgments[0], dimension: "tone" }, ...complete.atomicJudgments.slice(1)],
+  };
+  assert.throws(() => validateMvpJudgeRecord(wrongDimension, product), Error);
+  assert.throws(() => validateMvpJudgeRecord(complete, { ...product, results: product.results.slice(1) }), Error);
+  assert.throws(() => validateMvpJudgeRecord(complete, { ...product, scope: "workflow" }), Error);
+  const inconsistentFixture = structuredClone(product);
+  inconsistentFixture.results[0] = {
+    ...inconsistentFixture.results[0],
+    fixture: { ...inconsistentFixture.fixture, fixtureHash: "inconsistent" },
+  };
+  assert.throws(() => validateMvpJudgeRecord(judgeRecord(inconsistentFixture), inconsistentFixture), Error);
+  const rubric = loadMvpJudgeRubric();
+  const extraEntryField = structuredClone(rubric);
+  extraEntryField.rubrics[0].unexpected = true;
+  const extraQuestionField = structuredClone(rubric);
+  extraQuestionField.rubrics[0].questions[0].unexpected = true;
+  const missingDimension = structuredClone(rubric);
+  missingDimension.rubrics[0].questions.pop();
+  for (const invalidRubric of [extraEntryField, extraQuestionField, missingDimension]) {
+    assert.throws(() => validateMvpJudgeRubric(invalidRubric), Error);
+  }
+});
+
+test("advisory judge verdicts never alter deterministic acceptance", () => {
+  const fixture = { fixtureVersion: "mvp-demo-v2", fixtureHash: "fixture-hash" };
+  const product = {
+    runId: "product-run", completedAt: "2026-07-20T00:00:00Z", sourceRevision: "abc", scope: "all", fixture,
+    environment: "local-synthetic", harness: "deepagents", model: "gpt-test",
+    skill: { name: "engagement-meeting-prep", sha256: "hash" },
+    results: canonicalAtomicResults(fixture), workflows: canonicalWorkflowResults(fixture),
+  };
+  const review = {
+    productRunId: "product-run", sourceRevision: "abc", fixtureVersion: "mvp-demo-v2", fixtureHash: "fixture-hash",
+    skillSha256: "hash", reviewer: "Human Reviewer", reviewedAt: "2026-07-20T01:00:00Z",
+    reviews: [{ workflowId: "ACME-5-full-conversation", status: "APPROVED" }],
+  };
+  const passed = buildMvpScorecard(product, wazaGate(), review, judgeRecord(product, "pass"));
+  const failed = buildMvpScorecard(product, wazaGate(), review, judgeRecord(product, "fail"));
+  assert.equal(passed.lanes.advisoryJudge.status, "RECORDED");
+  assert.equal(failed.lanes.advisoryJudge.atomic.failed, 21);
+  assert.equal(passed.acceptance.status, "READY_FOR_BASELINE");
+  assert.equal(failed.acceptance.status, "READY_FOR_BASELINE");
+  assert.equal(passed.lanes.productRuntime.hardGatePass, failed.lanes.productRuntime.hardGatePass);
+});
+
+test("the scorecard preserves judge details and safely renders invalid judge diagnostics", () => {
+  const product = canonicalJudgeProduct();
+  const recorded = buildMvpScorecard(product, wazaGate(), null, judgeRecord(product));
+  assert.equal(recorded.lanes.advisoryJudge.atomic.judgments.length, 21);
+  assert.equal(recorded.lanes.advisoryJudge.workflows.judgments.length, 3);
+  const paddedReason = judgeRecord(product);
+  paddedReason.atomicJudgments[0].reason = "  The recorded reply is adequately supported.  ";
+  assert.equal(validateMvpJudgeRecord(paddedReason, product).atomicJudgments[0].reason, "The recorded reply is adequately supported.");
+  const invalid = buildMvpScorecard(product, wazaGate(), null, { ...judgeRecord(product), fixtureHash: "bad\r|hash" });
+  const markdown = renderMvpScorecard(invalid);
+  assert.equal(invalid.lanes.advisoryJudge.status, "INVALID");
+  assert.match(markdown, /Advisory judge diagnostic/);
+  assert.match(markdown, /bad \\\|hash/);
+  assert.doesNotMatch(markdown, /\r/);
+  const backslashPipe = buildMvpScorecard(product, wazaGate(), null, { ...judgeRecord(product), fixtureHash: "bad\\|hash" });
+  const backslashPipeMarkdown = renderMvpScorecard(backslashPipe);
+  const safelyEscaped = `bad${"\\".repeat(3)}|hash`;
+  assert.equal(backslashPipeMarkdown.includes(safelyEscaped), true);
+  assert.equal(backslashPipeMarkdown.includes("bad\\|hash"), false);
+});
+
+test("the scorecard merger keeps its three- and four-argument forms compatible", () => {
+  const directory = mkdtempSync(join(tmpdir(), "csa-mvp-scorecard-"));
+  try {
+    const product = canonicalJudgeProduct();
+    const review = {
+      productRunId: product.runId, sourceRevision: product.sourceRevision,
+      fixtureVersion: product.fixture.fixtureVersion, fixtureHash: product.fixture.fixtureHash, skillSha256: product.skill.sha256,
+      reviewer: "Human Reviewer", reviewedAt: "2026-07-20T01:00:00Z",
+      reviews: [{ workflowId: "ACME-5-full-conversation", status: "APPROVED" }],
+    };
+    const productPath = join(directory, "product.json");
+    const wazaPath = join(directory, "waza.json");
+    const reviewPath = join(directory, "review.json");
+    writeFileSync(productPath, JSON.stringify(product));
+    writeFileSync(wazaPath, JSON.stringify(wazaGate()));
+    writeFileSync(reviewPath, JSON.stringify(review));
+    for (const [prefix, args] of [
+      [join(directory, "three"), [productPath, wazaPath, join(directory, "three")]],
+      [join(directory, "four"), [productPath, wazaPath, join(directory, "four"), reviewPath]],
+    ]) {
+      execFileSync(process.execPath, ["scripts/mvp_scorecard_merge.mjs", ...args], { cwd: process.cwd(), stdio: "pipe" });
+      assert.equal(JSON.parse(readFileSync(`${prefix}.json`, "utf8")).lanes.advisoryJudge.status, "NOT_SUPPLIED");
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

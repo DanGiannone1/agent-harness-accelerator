@@ -3,6 +3,8 @@
 App state lives in **Azure Cosmos DB** as a set of documents in one container:
 
 - ``users``            — the account registry: seeded users with password hashes + persona.
+- ``personal-{uid}``   — one private aggregate per authenticated actor for Tasks,
+  Calendar events, and in-app Reminders.
 - ``eng-*``           — shared **engagement** documents (M2+): records + members + conventions.
 
 Every mutation goes through the optimistic-ETag ``_update_doc`` path, one document at a
@@ -34,6 +36,8 @@ _LOCK = threading.Lock()
 
 _USERS_DOC_ID = "users"
 _container_singleton = None
+
+_PERSONAL_STATE_KEYS = ("currentRoute", "personalTasks", "calendarEvents", "reminders")
 
 
 def _container():
@@ -176,6 +180,8 @@ def ensure_seeded(demo_password: str) -> None:
             _container().replace_item(item=_USERS_DOC_ID, body=users_doc)
         except cosmos_exceptions.CosmosResourceNotFoundError:
             _container().create_item(users_doc)
+    for user in users_doc["users"]:
+        _ensure_personal_workspace_seeded(user["id"], demo=True)
     _seed_engagements()
 
 
@@ -260,6 +266,7 @@ def ensure_entra_user(tid: str, oid: str, username: str, display_name: str) -> d
 
     _ensure_user_registry()
     _update_raw(_USERS_DOC_ID, _mut)
+    _ensure_personal_workspace_seeded(uid, demo=False)
     return get_user(uid)
 
 
@@ -313,6 +320,104 @@ def _update_raw(doc_id: str, mutator):
     raise RuntimeError(
         f"doc {doc_id!r} update failed after {_MAX_UPDATE_RETRIES} retries (write contention)"
     ) from last_exc
+
+
+# ── Personal workspaces ──────────────────────────────────────────────────────
+# Private data is deliberately a separate document from shared Engagements.
+# Its ID and partition key are deterministically derived only from the authenticated
+# actor ID supplied by the app tier; records themselves carry no caller-controlled owner.
+def _personal_workspace_id(user_id: str) -> str:
+    return f"personal-{_valid_user(user_id)}"
+
+
+def _new_personal_workspace(user_id: str, *, demo: bool) -> dict:
+    uid = _valid_user(user_id)
+    doc = {
+        "id": _personal_workspace_id(uid),
+        "sessionId": _personal_workspace_id(uid),
+        "currentRoute": "/home",
+        "personalTasks": [],
+        "calendarEvents": [],
+        "reminders": [],
+    }
+    if demo:
+        # Deterministic, harmless fixtures make each demo account's private
+        # workspace demonstrable without implying any external delivery.
+        doc["personalTasks"] = [{
+            "id": "t-1", "title": "Review personal workspace", "status": "To do",
+            "priority": "Medium", "group": "Personal", "dueDate": "2030-01-15",
+            "notes": "Seeded private demo task.", "subtasks": [],
+            "createdAt": "2030-01-01T00:00:00+00:00",
+        }]
+        doc["calendarEvents"] = [{
+            "id": "e-1", "title": "Personal planning", "date": "2030-01-15",
+            "start": "09:00", "end": "09:30", "type": "Focus",
+            "notes": "Seeded private demo event.",
+        }]
+        doc["reminders"] = [{
+            "id": "s-1", "title": "Weekly planning reminder", "message": "Plan the week.",
+            "frequency": "weekly", "dueDate": "2030-01-07", "time": "09:00",
+            "timezone": "UTC", "daysOfWeek": [0], "enabled": True,
+            "nextDueAt": "2030-01-07T09:00:00+00:00", "createdAt": "2030-01-01T00:00:00+00:00",
+        }]
+    return doc
+
+
+def _ensure_personal_workspace_seeded(user_id: str, *, demo: bool) -> None:
+    doc = _new_personal_workspace(user_id, demo=demo)
+    try:
+        _container().create_item(doc)
+    except cosmos_exceptions.CosmosResourceExistsError:
+        pass
+
+
+def _personal_state(doc: dict) -> dict:
+    """Return only the public personal-state fields, with null-safe collections."""
+    state = {key: doc.get(key) for key in _PERSONAL_STATE_KEYS}
+    # Workspaces created before Home became the default persisted /engagements.
+    # Normalize that one legacy seed value at the read boundary so an upgrade
+    # lands existing users on Home without deleting or rewriting their records.
+    if not state["currentRoute"] or state["currentRoute"] == "/engagements":
+        state["currentRoute"] = "/home"
+    for key in ("personalTasks", "calendarEvents", "reminders"):
+        if state[key] is None:
+            state[key] = []
+    return state
+
+
+def load_personal_workspace(user_id: str) -> dict | None:
+    uid = _valid_user(user_id)
+    if get_user(uid) is None:
+        return None
+    doc_id = _personal_workspace_id(uid)
+    try:
+        doc = _container().read_item(item=doc_id, partition_key=doc_id)
+    except cosmos_exceptions.CosmosResourceNotFoundError:
+        # An existing actor from before this aggregate was introduced gets an
+        # empty private workspace; demo fixture seeding remains startup-only.
+        _ensure_personal_workspace_seeded(uid, demo=False)
+        try:
+            doc = _container().read_item(item=doc_id, partition_key=doc_id)
+        except cosmos_exceptions.CosmosResourceNotFoundError:
+            return None
+    return _personal_state({key: value for key, value in doc.items() if not key.startswith("_")})
+
+
+def update_personal_workspace(user_id: str, mutator):
+    """ETag-safe update of exactly one authenticated actor's private aggregate."""
+    uid = _valid_user(user_id)
+    if get_user(uid) is None:
+        raise LookupError("unknown user")
+    doc_id = _personal_workspace_id(uid)
+    _ensure_personal_workspace_seeded(uid, demo=False)
+
+    def _mut(doc):
+        state = _personal_state(doc)
+        result = mutator(state)
+        doc.update(state)
+        return result
+
+    return _update_raw(doc_id, _mut)
 
 
 # ── Engagements ─────────────────────────────────────────────────────────────────
@@ -454,13 +559,19 @@ def list_engagements_for(user_id: str) -> list[dict]:
 
 
 def supported_app_state_for(user_id: str) -> dict:
-    """Return the only durable product state exposed to a signed-in user."""
+    """Return the signed-in user's private data and visible shared Engagements."""
     uid = _valid_user(user_id)
     user = get_user(uid)
     if user is None:
         raise LookupError("unknown user")
+    personal = load_personal_workspace(uid)
+    if personal is None:
+        raise LookupError("personal workspace missing")
     return {
-        "currentRoute": "/engagements",
+        "currentRoute": personal["currentRoute"],
+        "personalTasks": personal["personalTasks"],
+        "calendarEvents": personal["calendarEvents"],
+        "reminders": personal["reminders"],
         "engagements": list_engagements_for(uid),
         "user": {
             "id": user["id"],
@@ -514,69 +625,75 @@ def find_engagement_item(eng: dict, kind: str, ref: str) -> dict | None:
 
 
 def _seed_engagements() -> None:
-    """Demo fixture (idempotent): two similarly-named engagements for the ambiguity demo,
-    different membership shapes, one French-deliverables convention."""
+    """Demo fixture (idempotent): three CSA customer engagements around the Acme
+    Internal AI Chatbot narrative. Membership shapes differ so authorization is
+    demonstrable — dan owns Acme and co-edits Initech, ava owns Initech and
+    co-edits Acme, and sam solely owns Globex (nobody else is a member)."""
     container = _container()
     fixtures = [
         {
-            "id": "eng-website-launch", "name": "Website Launch",
-            "description": "Marketing site refresh and launch",
-            "customer": "Contoso Retail", "stage": "Build",
-            "status": "yellow",
-            "statusNote": "CMS migration slipped a week; launch date at risk until content freeze lands.",
-            "targetDate": "2026-07-24",
+            "id": "eng-acme-ai-chatbot", "name": "Acme Internal AI Chatbot",
+            "description": "Employee-facing internal assistant on Azure OpenAI, grounded with "
+                           "RAG over Acme's HR and IT policy documents.",
+            "customer": "Acme Corp", "stage": "Build",
+            "status": "green", "statusNote": "",
+            "startDate": "2026-06-01", "targetDate": "2026-09-30",
             "milestones": [
-                {"id": "m-1", "title": "Design sign-off", "dueDate": "2026-07-01",
+                {"id": "m-1", "title": "Architecture sign-off", "dueDate": "2026-06-20",
                  "status": "Done", "notes": ""},
-                {"id": "m-2", "title": "Content freeze", "dueDate": "2026-07-18",
+                {"id": "m-2", "title": "Pilot to 500 employees", "dueDate": "2026-09-30",
                  "status": "In progress", "notes": ""},
             ],
             "risks": [
-                {"id": "r-1", "title": "CMS migration overrun", "severity": "Medium",
-                 "status": "Open", "mitigation": "Parallel-run old CMS until cutover.",
+                {"id": "r-1", "title": "Data-privacy review pending", "severity": "High",
+                 "status": "Open",
+                 "mitigation": "Security review of the RAG data boundary with Acme IT Security.",
                  "owner": "dan"},
             ],
             "actions": [
-                {"id": "a-1", "title": "Confirm CDN contract renewal", "owner": "dan",
-                 "dueDate": "2026-07-15", "status": "Open", "notes": ""},
+                {"id": "a-1", "title": "Send architecture diagram to Dana Okafor", "owner": "dan",
+                 "dueDate": "2026-07-30", "status": "Open", "notes": ""},
             ],
-            "members": [{"userId": "dan", "role": "owner"}, {"userId": "sam", "role": "viewer"}],
+            "members": [{"userId": "dan", "role": "owner"}, {"userId": "ava", "role": "editor"}],
             "conventions": [],
             "tasks": [
-                {"id": "t-1", "title": "Draft launch checklist", "status": "In progress",
-                 "priority": "High", "group": "Launch", "dueDate": "2026-07-16",
+                {"id": "t-1", "title": "Finalize RAG grounding source list", "status": "In progress",
+                 "priority": "High", "group": "Build", "dueDate": "2026-07-31",
                  "subtasks": [], "notes": "", "createdAt": _now_iso()},
-                {"id": "t-2", "title": "Review homepage copy", "status": "To do",
-                 "priority": "Medium", "group": "Content", "dueDate": "2026-07-14",
+                {"id": "t-2", "title": "Draft pilot rollout comms", "status": "To do",
+                 "priority": "Medium", "group": "Launch", "dueDate": "2026-08-15",
                  "subtasks": [], "notes": "", "createdAt": _now_iso()},
             ],
         },
         {
-            "id": "eng-product-launch", "name": "Product Launch",
-            "description": "V2 product rollout",
-            "customer": "Fabrikam", "stage": "Design",
-            "targetDate": "2026-08-28",
+            "id": "eng-globex-support-copilot", "name": "Globex Support Copilot",
+            "description": "Customer-support copilot pilot for Globex's tier-1 help desk.",
+            "customer": "Globex", "stage": "Design",
+            "status": "green", "statusNote": "",
+            "startDate": "2026-07-01", "targetDate": "2026-10-15",
             "milestones": [
-                {"id": "m-1", "title": "Pricing model approved", "dueDate": "2026-07-22",
+                {"id": "m-1", "title": "Intent taxonomy approved", "dueDate": "2026-07-25",
                  "status": "Planned", "notes": ""},
             ],
-            "members": [{"userId": "ava", "role": "owner"}, {"userId": "dan", "role": "editor"}],
-            "conventions": [
-                {"id": "c-1", "text": "Status documents are written in French.", "createdBy": "ava",
-                 "createdAt": _now_iso()},
-            ],
-            "tasks": [
-                {"id": "t-1", "title": "Finalize pricing tiers", "status": "To do",
-                 "priority": "High", "group": "Launch", "dueDate": "2026-07-15",
-                 "subtasks": [], "notes": "", "createdAt": _now_iso()},
-            ],
-        },
-        {
-            "id": "eng-q3-budget", "name": "Q3 Budget",
-            "description": "Quarterly budget planning",
-            "members": [{"userId": "ava", "role": "owner"}],
+            "members": [{"userId": "sam", "role": "owner"}],
             "conventions": [],
             "tasks": [],
+        },
+        {
+            "id": "eng-initech-doc-search", "name": "Initech Document Search",
+            "description": "Enterprise document search over Initech's internal knowledge base "
+                           "using Azure AI Search.",
+            "customer": "Initech", "stage": "Discovery",
+            "status": "yellow",
+            "statusNote": "Waiting on Initech to provide the sample document corpus.",
+            "startDate": "2026-07-10", "targetDate": "2026-11-30",
+            "members": [{"userId": "ava", "role": "owner"}, {"userId": "dan", "role": "editor"}],
+            "conventions": [],
+            "tasks": [
+                {"id": "t-1", "title": "Review Initech sample corpus once received", "status": "Blocked",
+                 "priority": "Medium", "group": "Discovery", "dueDate": "",
+                 "subtasks": [], "notes": "", "createdAt": _now_iso()},
+            ],
         },
     ]
     for f in fixtures:
