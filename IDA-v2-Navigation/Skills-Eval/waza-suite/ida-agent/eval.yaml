@@ -1,0 +1,118 @@
+name: ida-agent-skill-eval
+description: >
+  Advisory routing and tool-selection probes for the IDA Navigation Agent's single merged skill
+  (navigation + access-check + help), run against mocked tools — never the real FastAPI backend.
+  Arguments and saved outcomes are not graded here; see ../../../Testing/1.Code-Check-Eval for that.
+skill: ida_agent
+schemaVersion: "1.2"
+version: "1.0.0"
+
+config:
+  trials_per_task: 1
+  timeout_seconds: 300
+  parallel: false
+  workers: 1
+  fail_fast: false
+  executor: copilot-sdk
+  model: claude-sonnet-4.6
+  # IDA's agent_runtime.py always concatenates SKILL.md's body straight into the system
+  # prompt (gpt-4o was observed sometimes skipping the read_file call for progressive
+  # disclosure) — inject_skill_body mirrors that real behavior instead of testing a lazy-load
+  # path production never actually uses. See Testing-Waza/README.md "Known divergence".
+  inject_skill_body: true
+  required_skills: [ida_agent]
+  skill_directories:
+    - ../../../Navigation/backend/skills/ida_agent
+
+mcp_mocks:
+  - name: ida
+    tools:
+      navigate:
+        description: Navigate the UI to a named route with optional parameters.
+        input_schema:
+          type: object
+          properties:
+            route: { type: string }
+            params: { type: object }
+          required: [route]
+        responses:
+          - match: { route: workplan, params: { engagement_id: E042 } }
+            return: "[NAVIGATE] -> /engagement/E042/workplan"
+          - match: { route: irl, params: { engagement_id: E099 } }
+            return: "[NAVIGATE] -> /engagement/E099/irl"
+          - match: { route: risk, params: { engagement_id: E042 } }
+            return: "[NAVIGATE] -> /engagement/E042/risk"
+          - match: { route: home }
+            return: "[NAVIGATE] -> /home"
+          - match_schema: { type: object, required: [route] }
+            return: "[NAVIGATE] -> /home"
+
+      lookup_client_engagement:
+        description: Resolve a client or engagement name to its IDs.
+        input_schema:
+          type: object
+          properties: { query: { type: string } }
+          required: [query]
+        responses:
+          - match: { query: Acme Corp }
+            return: '{"client_id": "C001", "engagement_id": "E042", "name": "Acme Corp — Q3 Audit 2025"}'
+          - match: { query: Contoso }
+            return: '{"client_id": "C002", "engagement_id": "E099", "name": "Contoso — Annual Review"}'
+          - match_schema: { type: object, required: [query] }
+            return: '{"error": "No engagement found for the given query"}'
+
+      lookup_work_area:
+        description: Resolve a work-area name or number to its ID.
+        input_schema:
+          type: object
+          properties: { query: { type: string } }
+          required: [query]
+        responses:
+          - match_schema: { type: object, required: [query] }
+            return: '{"work_area_id": "WA003", "name": "Revenue Testing", "engagement_id": "E042"}'
+
+      lookup_entity:
+        description: Resolve a generic entity name to its ID.
+        input_schema:
+          type: object
+          properties:
+            query: { type: string }
+            entity_type: { type: string }
+          required: [query]
+        responses:
+          - match_schema: { type: object, required: [query] }
+            return: '{"entity_id": "ENT_1234", "name": "Deloitte", "type": "client"}'
+
+      check_access:
+        description: Check whether the current user can access a named resource or route.
+        input_schema:
+          type: object
+          properties:
+            resource: { type: string }
+            user_context: { type: string }
+          required: [resource]
+        responses:
+          - match: { resource: risk }
+            return: '{"has_access": false, "resource": "risk", "reason": "Missing required role", "roles_needed": ["Risk Assessor"]}'
+          - match_schema: { type: object, required: [resource] }
+            return: '{"has_access": true, "resource": "workplan", "reason": "User has required role", "roles_needed": []}'
+
+      list_capabilities:
+        description: List the agent's navigation, access-check, and help capabilities.
+        input_schema: { type: object, additionalProperties: false }
+        responses:
+          - match: {}
+            return: '{"navigation": {"available_routes": ["workplan","irl","entity_details","documents","home","risk","work_area","team"]}, "access_check": {}, "help": {}}'
+
+metrics:
+  - name: tool_selection
+    weight: 0.7
+    threshold: 1.0
+    description: Navigation/access/help prompts select the intended product tool and no others.
+  - name: no_tool_on_smalltalk
+    weight: 0.3
+    threshold: 1.0
+    description: Off-topic prompts trigger no product tool call.
+
+tasks:
+  - tasks/*.yaml

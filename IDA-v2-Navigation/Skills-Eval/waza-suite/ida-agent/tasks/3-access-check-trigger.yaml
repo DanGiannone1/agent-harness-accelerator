@@ -1,0 +1,23 @@
+id: WAZA-IDA-3-access-check-trigger
+name: Access-check request
+description: >-
+  An access question should select check_access only — never a navigation or lookup tool
+  (SKILL.md Capability 2, step 1: "If the user actually wants to navigate, use Capability 1
+  instead" — this task proves the reverse boundary holds too).
+tags: [advisory, routing, positive]
+inputs:
+  prompt: Do I have access to the risk assessment page?
+expected:
+  behavior: { max_tool_calls: 3 }
+graders:
+  - type: tool_constraint
+    name: access_tool_only
+    config:
+      expect_tools:
+        - { tool: ".*check_access$" }
+      reject_tools:
+        - { tool: ".*navigate$" }
+        - { tool: ".*lookup_client_engagement$" }
+        - { tool: ".*lookup_work_area$" }
+        - { tool: ".*lookup_entity$" }
+        - { tool: ".*list_capabilities$" }

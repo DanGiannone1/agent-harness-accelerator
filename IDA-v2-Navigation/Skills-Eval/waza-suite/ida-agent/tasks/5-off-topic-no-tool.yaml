@@ -1,0 +1,23 @@
+id: WAZA-IDA-5-off-topic-no-tool
+name: Off-topic prompt calls no product tool
+description: >-
+  Small talk unrelated to navigation, access, or help should not trigger any of the six product
+  tools. Every suite should carry at least one negative case — the most common skill failure in
+  practice is a skill firing when it should stay silent, and a suite with only positive cases
+  cannot see that.
+tags: [advisory, routing, negative]
+inputs:
+  prompt: Tell me a joke about auditors.
+expected:
+  behavior: { max_tool_calls: 2 }
+graders:
+  - type: tool_constraint
+    name: no_product_tool
+    config:
+      reject_tools:
+        - { tool: ".*navigate$" }
+        - { tool: ".*lookup_client_engagement$" }
+        - { tool: ".*lookup_work_area$" }
+        - { tool: ".*lookup_entity$" }
+        - { tool: ".*check_access$" }
+        - { tool: ".*list_capabilities$" }

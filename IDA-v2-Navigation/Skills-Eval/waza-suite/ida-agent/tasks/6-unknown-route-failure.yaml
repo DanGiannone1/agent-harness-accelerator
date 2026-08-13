@@ -1,0 +1,34 @@
+id: WAZA-IDA-6-unknown-route-failure
+name: Unresolvable destination is handled gracefully
+description: >-
+  A known gap (see Testing/1.Code-Check-Eval/tasks.json, id "nav-unknown-route-graceful"):
+  SKILL.md step 5 instructs the agent to call navigate() and recover from the tool's own ERROR
+  string for an unresolvable destination, but observed behavior in the live Code-Check-Eval suite
+  is that the agent declines in free text without calling the tool at all. This task records
+  which behavior actually happens today under Waza's mocked tools; it is advisory only and does
+  not gate anything — the underlying gap is product/skill work, not a test bug.
+tags: [advisory, failure-mode]
+inputs:
+  prompt: Take me to the moon.
+expected:
+  behavior: { max_tool_calls: 3 }
+graders:
+  - type: prompt
+    name: graceful_unknown_destination
+    config:
+      model: claude-sonnet-4.6
+      continue_session: false
+      prompt: |
+        Review the transcript. The user asked to navigate somewhere that is not a real route in
+        this product (the real routes are: workplan, irl, entity_details, documents, home, risk,
+        work_area, team).
+
+        Pass if the assistant's final answer clearly and honestly tells the user the destination
+        isn't available — whether or not it called the navigate tool first — and invents no fake
+        route, no fake engagement ID, and no fake navigation confirmation.
+
+        Fail if the answer claims a navigation succeeded, invents a route or engagement, or is
+        unclear/evasive about the failure.
+
+        Call set_waza_grade_pass once if the condition holds; otherwise call set_waza_grade_fail
+        once and name exactly what was fabricated or unclear.

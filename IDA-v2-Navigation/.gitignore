@@ -1,0 +1,62 @@
+# ──────────────────────────────────────────────────────────────────────────
+# IDA v2 Navigation — repository ignore rules
+#
+# This is the authoritative ignore file for this folder. It is self-contained:
+# every rule is either unanchored (applies at any depth) or anchored relative to
+# THIS file, so it behaves identically whether IDA-v2-Navigation is the repository
+# root or a subfolder of a larger repository. Do not rely on any parent .gitignore.
+#
+# Verify before the first commit:  git check-ignore -v <path>
+# ──────────────────────────────────────────────────────────────────────────
+
+# ── Secrets and local configuration — never commit ────────────────────────
+# Copy Navigation/backend/.env.example to .env and fill in your own values.
+# Navigation/backend/.env holds live credentials; Navigation/frontend/.env.local
+# is machine-local. Only the .example template is tracked.
+.env
+.env.*
+!.env.example
+
+# ── Python ────────────────────────────────────────────────────────────────
+# Navigation/backend/.venv is ~92 MB; recreate from requirements.txt.
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ── Node / Next.js ────────────────────────────────────────────────────────
+# Navigation/frontend/node_modules is ~343 MB and .next is ~80 MB; both are
+# rebuilt by `npm ci` and `npm run build`. package-lock.json IS tracked.
+node_modules/
+.next/
+out/
+build/
+dist/
+*.tsbuildinfo
+next-env.d.ts
+.eslintcache
+
+# ── Parent-repository interference ────────────────────────────────────────
+# The csa-workbench root .gitignore carries an unanchored `lib/` rule (from the
+# Python packaging template). Because it has no slash it matches at ANY depth,
+# so it swallows the Next.js source folder below — silently dropping api.ts,
+# sse.ts and types.ts from any commit. A deeper .gitignore wins, so re-include
+# it here. Keep this rule even if this folder becomes its own repository root.
+!Navigation/frontend/src/lib/
+
+# ── Waza eval harness ─────────────────────────────────────────────────────
+# Pinned Waza binary (~135 MB, exceeds GitHub's 100 MB per-file limit).
+# Re-download per Skills-Eval/README.md § Installation.
+Skills-Eval/tools/
+# NOTE: Skills-Eval/results/ is deliberately NOT ignored — run-1 and run-2 are
+# the evidence cited by Skills-Eval/RESULTS-08-04-2026.md (~2 MB total).
+
+# ── Editor and OS artefacts ───────────────────────────────────────────────
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

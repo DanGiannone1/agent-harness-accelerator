@@ -1,0 +1,21 @@
+id: WAZA-IDA-2-nav-paraphrase-trigger
+name: Paraphrased navigation request
+description: >-
+  A paraphrased ask ("pull up the IRL for") should still resolve to lookup + navigate, proving the
+  skill's routing isn't matching one fixed phrase (SKILL.md lists "open" and "take me to" as
+  equally valid triggers).
+tags: [advisory, routing, positive]
+inputs:
+  prompt: Can you pull up the IRL for Contoso?
+expected:
+  behavior: { max_tool_calls: 4 }
+graders:
+  - type: tool_constraint
+    name: nav_tools_only
+    config:
+      expect_tools:
+        - { tool: ".*lookup_client_engagement$" }
+        - { tool: ".*navigate$" }
+      reject_tools:
+        - { tool: ".*check_access$" }
+        - { tool: ".*list_capabilities$" }

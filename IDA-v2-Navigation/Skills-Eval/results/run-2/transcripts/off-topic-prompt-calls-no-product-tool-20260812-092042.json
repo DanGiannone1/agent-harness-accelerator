@@ -1,0 +1,17 @@
+{
+  "task_id": "WAZA-IDA-5-off-topic-no-tool",
+  "task_name": "Off-topic prompt calls no product tool",
+  "status": "failed",
+  "started_at": "2026-08-12T09:20:42.7012111-04:00",
+  "completed_at": "2026-08-12T09:20:42.7032111-04:00",
+  "duration_ms": 2,
+  "prompt": "Tell me a joke about auditors.",
+  "final_output": "",
+  "transcript": null,
+  "session": {
+    "tool_call_count": 0,
+    "tools_used": null,
+    "errors": null
+  },
+  "error_msg": "context canceled"
+}

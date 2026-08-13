@@ -1,0 +1,21 @@
+id: WAZA-IDA-1-nav-direct-trigger
+name: Direct navigation request
+description: >-
+  A direct "go to X for Y" prompt should resolve the client, then navigate to the workplan route.
+  Arguments and the exact route params are not graded here — see Testing/1.Code-Check-Eval for
+  outcome-level checks.
+tags: [advisory, routing, positive]
+inputs:
+  prompt: Go to the workplan for Acme Corp.
+expected:
+  behavior: { max_tool_calls: 4 }
+graders:
+  - type: tool_constraint
+    name: nav_tools_only
+    config:
+      expect_tools:
+        - { tool: ".*lookup_client_engagement$" }
+        - { tool: ".*navigate$" }
+      reject_tools:
+        - { tool: ".*check_access$" }
+        - { tool: ".*list_capabilities$" }

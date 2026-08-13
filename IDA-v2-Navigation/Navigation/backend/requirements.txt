@@ -1,0 +1,21 @@
+# ─────────────────────────────────────────────────────────────────────────
+# Pinned to exact versions, not >= ranges. "Latest everything" was tested
+# and breaks (langchain 1.3.13 + langgraph 1.2.9 -> ImportError:
+# cannot import name 'ToolCallTransformer' from langgraph.prebuilt).
+# This is the exact combination verified to work together.
+# ─────────────────────────────────────────────────────────────────────────
+deepagents==0.6.11
+langchain==1.3.11
+langchain-core==1.4.8
+langchain-openai==1.3.3
+langgraph==1.2.6
+
+# Web service
+fastapi==0.121.2
+uvicorn[standard]==0.38.0
+
+azure-identity>=1.17.0
+PyYAML>=6.0
+python-dotenv>=1.0.0
+azure-monitor-opentelemetry>=1.8.1
+azure-monitor-opentelemetry-exporter>=1.0.0b55

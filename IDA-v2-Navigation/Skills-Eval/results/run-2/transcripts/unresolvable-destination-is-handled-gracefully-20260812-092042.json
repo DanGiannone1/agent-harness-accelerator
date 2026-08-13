@@ -1,0 +1,17 @@
+{
+  "task_id": "WAZA-IDA-6-unknown-route-failure",
+  "task_name": "Unresolvable destination is handled gracefully",
+  "status": "failed",
+  "started_at": "2026-08-12T09:20:42.7044173-04:00",
+  "completed_at": "2026-08-12T09:20:42.7054173-04:00",
+  "duration_ms": 1,
+  "prompt": "Take me to the moon.",
+  "final_output": "",
+  "transcript": null,
+  "session": {
+    "tool_call_count": 0,
+    "tools_used": null,
+    "errors": null
+  },
+  "error_msg": "context canceled"
+}

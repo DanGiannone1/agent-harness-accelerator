@@ -1,0 +1,20 @@
+id: WAZA-IDA-4-help-trigger
+name: Help / capabilities request
+description: A "what can you do" prompt should select list_capabilities only.
+tags: [advisory, routing, positive]
+inputs:
+  prompt: What can you help me with?
+expected:
+  behavior: { max_tool_calls: 2 }
+graders:
+  - type: tool_constraint
+    name: help_tool_only
+    config:
+      expect_tools:
+        - { tool: ".*list_capabilities$" }
+      reject_tools:
+        - { tool: ".*navigate$" }
+        - { tool: ".*check_access$" }
+        - { tool: ".*lookup_client_engagement$" }
+        - { tool: ".*lookup_work_area$" }
+        - { tool: ".*lookup_entity$" }
