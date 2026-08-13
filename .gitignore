@@ -240,3 +240,6 @@ logs/
 
 # Claude worktrees are session-scoped checkouts, never repo content.
 .claude/worktrees/
+
+# Agent Framework example lane: local SQLite state, reseeded by deleting it.
+examples/agent-framework-lane/.workbench-state/
