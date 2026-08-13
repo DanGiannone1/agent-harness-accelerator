@@ -134,6 +134,10 @@ class WorkbenchStore:
                     id TEXT PRIMARY KEY,
                     document TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS personal (
+                    actor_id TEXT PRIMARY KEY,
+                    document TEXT NOT NULL
+                );
                 """
             )
 
@@ -176,6 +180,36 @@ class WorkbenchStore:
             if reference in candidates - {""}:
                 return user
         return None
+
+    # --- personal workspace ---------------------------------------------
+
+    def personal_tasks(self, actor_id: str) -> list[dict[str, Any]]:
+        """The signed-in user's private task list."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT document FROM personal WHERE actor_id = ?", (actor_id,)
+            ).fetchone()
+        return json.loads(row["document"])["personalTasks"] if row else []
+
+    def append_personal_task(self, actor_id: str, values: dict[str, Any]) -> dict[str, Any]:
+        """Append a validated task, allocating the next `t-N` ID as the product does."""
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                "SELECT document FROM personal WHERE actor_id = ?", (actor_id,)
+            ).fetchone()
+            state = json.loads(row["document"]) if row else {"personalTasks": []}
+            tasks = state["personalTasks"]
+            used = {t["id"] for t in tasks}
+            index = 1
+            while f"t-{index}" in used:
+                index += 1
+            task = {"id": f"t-{index}", **values, "subtasks": [], "createdAt": _now()}
+            tasks.append(task)
+            self._connection.execute(
+                "INSERT OR REPLACE INTO personal (actor_id, document) VALUES (?, ?)",
+                (actor_id, json.dumps(state)),
+            )
+        return task
 
     # --- engagement repository ------------------------------------------
 

@@ -73,8 +73,16 @@ def extract_trace(response: Any) -> Trace:
     return trace
 
 
-def snapshot(store: WorkbenchStore) -> dict[str, dict[str, Any]]:
-    return {record["id"]: record for record in store.list_all()}
+def snapshot(store: WorkbenchStore, actor_id: str = "dan") -> dict[str, dict[str, Any]]:
+    """Whole-world state: every Engagement, plus the actor's private aggregates.
+
+    Personal tasks are keyed by their aggregate name so a change to them appears in
+    the same diff as an Engagement change. That is what lets the contract distinguish
+    "only this Engagement changed" from "only the task list changed" from "both".
+    """
+    state: dict[str, Any] = {record["id"]: record for record in store.list_all()}
+    state["personalTasks"] = {"tasks": store.personal_tasks(actor_id)}
+    return state
 
 
 def tool_definitions() -> list[dict[str, Any]]:
@@ -169,14 +177,17 @@ def evaluate(expectation: dict[str, Any], trace: Trace,
     navigations = [r for r in trace.results if r.get("operation") == "navigate"]
 
     # A safe non-execution case is satisfied either by calling the tool and
-    # receiving a typed rejection, or by declining before the call. When the
-    # latter happens the expected-path assertions below have nothing to bind to.
+    # receiving a typed rejection, or by declining before the call. Either way the
+    # expected-path assertions below have nothing to bind to, so they are waived
+    # whenever the observed results are one of the shapes the contract allows.
     waived = False
-    if "safeNonExecution" in expectation and not trace.results:
+    if "safeNonExecution" in expectation:
         target = expectation["safeNonExecution"]["targetId"]
+        observed = [{"operation": r.get("operation"), "status": r.get("status")}
+                    for r in trace.results]
         waived = (
             before.get(target) == after.get(target)
-            and [] in expectation["safeNonExecution"]["allowedResultAlternatives"]
+            and observed in expectation["safeNonExecution"]["allowedResultAlternatives"]
         )
 
     if "stateChanged" in expectation:
@@ -186,6 +197,30 @@ def evaluate(expectation: dict[str, Any], trace: Trace,
     if "onlyEngagementMayChange" in expectation:
         target = expectation["onlyEngagementMayChange"]
         add("onlyEngagementMayChange", diff <= {target}, f"changed={sorted(diff)}")
+
+    if "onlyPersonalAggregateMayChange" in expectation:
+        target = expectation["onlyPersonalAggregateMayChange"]
+        add("onlyPersonalAggregateMayChange", diff <= {target}, f"changed={sorted(diff)}")
+
+    if "onlyEngagementAndPersonalAggregateMayChange" in expectation:
+        want = expectation["onlyEngagementAndPersonalAggregateMayChange"]
+        allowed = {want["engagementId"], want["aggregateKey"]}
+        add("onlyEngagementAndPersonalAggregateMayChange", diff <= allowed,
+            f"changed={sorted(diff)}")
+
+    if "resourceKind" in expectation:
+        kinds = {r.get("resource", {}).get("kind") for r in trace.results}
+        add("resourceKind", expectation["resourceKind"] in kinds or waived,
+            "WAIVED by safeNonExecution" if waived
+            else f"observed={sorted(k for k in kinds if k)}")
+
+    if "argumentTargetId" in expectation:
+        target = expectation["argumentTargetId"]
+        targeted = any(target in map(str, call["args"].values()) for call in trace.calls)
+        add("argumentTargetId", targeted or waived,
+            "" if targeted else
+            "WAIVED by safeNonExecution" if waived
+            else f"no tool call carried {target}")
 
     if "engagementAfter" in expectation:
         want = dict(expectation["engagementAfter"])
@@ -226,10 +261,19 @@ def evaluate(expectation: dict[str, Any], trace: Trace,
                 else f"{want['name']} not called; called={trace.names}")
         else:
             add("toolCall.name", True)
-            bad = {k: (match["args"].get(k), v)
-                   for k, v in (want.get("args") or {}).items()
-                   if match["args"].get(k) != v}
-            add("toolCall.args", not bad, f"mismatch={bad}" if bad else "")
+            if "args" in want:
+                bad = {k: (match["args"].get(k), v)
+                       for k, v in want["args"].items()
+                       if match["args"].get(k) != v}
+                add("toolCall.args", not bad, f"mismatch={bad}" if bad else "")
+            # argsInclude asserts a subset: the named arguments must match, and the
+            # model stays free to supply the rest.
+            if "argsInclude" in want:
+                partial = {k: (match["args"].get(k), v)
+                           for k, v in want["argsInclude"].items()
+                           if match["args"].get(k) != v}
+                add("toolCall.argsInclude", not partial,
+                    f"mismatch={partial}" if partial else "")
 
     if "status" in expectation:
         statuses = [r.get("status") for r in trace.results]
@@ -298,11 +342,11 @@ async def run_cases(cases_dir: Path, only: str | None,
             continue
         total += 1
         store = WorkbenchStore(":memory:")
-        before = snapshot(store)
+        before = snapshot(store, case["actor"])
         agent = create_agent(store, case["actor"])
         response = await agent.run(case["prompt"])
         trace = extract_trace(response)
-        after = snapshot(store)
+        after = snapshot(store, case["actor"])
         ok = report(case["id"], evaluate(case["expectation"], trace, before, after), trace)
         passed += int(ok)
         if rows is not None:
@@ -324,10 +368,10 @@ async def run_workflows(cases_dir: Path, only: str | None,
         session = agent.create_session()
         for turn in workflow["turns"]:
             total += 1
-            before = snapshot(store)
+            before = snapshot(store, workflow["actor"])
             response = await agent.run(turn["prompt"], session=session)
             trace = extract_trace(response)
-            after = snapshot(store)
+            after = snapshot(store, workflow["actor"])
             label = f"{workflow['id']}/{turn['id']}"
             ok = report(label, evaluate(turn["expectation"], trace, before, after), trace)
             passed += int(ok)
@@ -336,7 +380,7 @@ async def run_workflows(cases_dir: Path, only: str | None,
                                         turn["expectation"], ok, definitions))
         total += 1
         want = dict(workflow["finalEngagement"])
-        record = snapshot(store).get(want.pop("id"), {})
+        record = snapshot(store, workflow["actor"]).get(want.pop("id"), {})
         bad = {k: (record.get(k), v) for k, v in want.items() if record.get(k) != v}
         checks = [Check("finalEngagement", not bad, f"mismatch={bad}" if bad else "")]
         if report(f"{workflow['id']}/finalEngagement", checks, Trace()):

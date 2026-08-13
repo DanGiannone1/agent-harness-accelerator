@@ -11,7 +11,7 @@ authoritative lanes are `npm run eval:mvp` and `npm run eval:foundry`.
 
 ## Boundaries
 
-- The tool contract mirrors the product. `workbench/engagements.py` and
+- The tool contract mirrors the product. `workbench/engagements.py`, `workbench/personal.py` and
   `workbench/results.py` are ports of [`workbench_core/`](../../workbench_core). Keep them
   behaviourally identical; if a product rule needs to change, change it in `workbench_core/`
   first and port it here.

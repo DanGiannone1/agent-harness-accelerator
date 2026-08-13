@@ -1,4 +1,4 @@
-"""The seven model-visible CSA Workbench product tools.
+"""The eight model-visible CSA Workbench product tools.
 
 The signed-in actor is bound when the tools are built, never taken as a tool
 argument, so the model cannot select whose data it reads or writes.
@@ -12,6 +12,7 @@ from agent_framework import tool
 from pydantic import Field
 
 from .engagements import EngagementService, Outcome
+from .personal import MAX_TASKS, PersonalWorkspaceError, task_values
 from .results import ProductToolResult, build_destination
 
 _ACTIVITY_TAIL = 5
@@ -34,6 +35,7 @@ def _summary(record: dict[str, Any], actor_id: str) -> dict[str, Any]:
     open_tasks = [task for task in record.get("tasks", []) if task.get("status") == "open"]
     return {
         "id": record["id"],
+        "kind": "engagement",
         "name": record.get("name", ""),
         "customer": record.get("customer", ""),
         "status": record.get("status", "green"),
@@ -57,6 +59,7 @@ def _detail(record: dict[str, Any], actor_id: str, resolve_user) -> dict[str, An
         })
     return {
         "id": record["id"],
+        "kind": "engagement",
         "name": record.get("name", ""),
         "description": record.get("description", ""),
         "customer": record.get("customer", ""),
@@ -203,6 +206,41 @@ def build_tools(service: EngagementService, store: Any, actor_id: str) -> list:
         return _mutation_result(outcome, "Shared.")
 
     @tool(approval_mode="never_require")
+    def create_task(
+        title: Annotated[str, Field(description="Task title, in the user's own words.")],
+        priority: Annotated[str, Field(
+            description="One of Low, Medium, or High.")] = "Medium",
+        status: Annotated[str, Field(
+            description="One of To do, In progress, Blocked, or Done.")] = "To do",
+        group: Annotated[str, Field(description="Optional grouping label.")] = "General",
+        due_date: Annotated[str, Field(
+            description="Optional due date in YYYY-MM-DD form.")] = "",
+        notes: Annotated[str, Field(description="Optional private notes.")] = "",
+    ) -> str:
+        """Create a private task for the signed-in user. Not an Engagement task."""
+        try:
+            values = task_values({
+                "title": title, "status": status, "priority": priority,
+                "group": group, "dueDate": due_date, "notes": notes,
+            })
+        except PersonalWorkspaceError as error:
+            return ProductToolResult(
+                status="invalid", code="task.invalid", operation="create_task",
+                message=str(error),
+            ).emit()
+        if len(store.personal_tasks(actor_id)) >= MAX_TASKS:
+            return ProductToolResult(
+                status="invalid", code="task.limit", operation="create_task",
+                message=f"tasks exceeds {MAX_TASKS} entries",
+            ).emit()
+        task = store.append_personal_task(actor_id, values)
+        return ProductToolResult(
+            status="committed", code="task.create.committed", operation="create_task",
+            message=f"Task [{task['id']}] created.",
+            resource={"id": task["id"], "kind": "task", **values},
+        ).emit()
+
+    @tool(approval_mode="never_require")
     def navigate(
         destination_id: Annotated[str, Field(
             description="One of engagements, engagement_overview, engagement_tasks, "
@@ -237,5 +275,5 @@ def build_tools(service: EngagementService, store: Any, actor_id: str) -> list:
 
     return [
         list_engagements, get_engagement, create_engagement, update_engagement,
-        set_engagement_status, share_engagement, navigate,
+        set_engagement_status, share_engagement, create_task, navigate,
     ]

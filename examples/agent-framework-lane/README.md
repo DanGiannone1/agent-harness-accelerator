@@ -26,7 +26,7 @@ lanes remain `npm run eval:mvp` (layer 3) and `npm run eval:foundry` (layer 4).
 | Contract keys this lane cannot observe are reported `UNVERIFIED`, never silently passed | [harness.py](harness.py) |
 | Scenarios are read from `tests/evals/`, not copied, so there is one source of truth | [harness.py](harness.py) |
 
-## The seven tools
+## The eight tools
 
 | Tool | Behaviour |
 |---|---|
@@ -36,9 +36,11 @@ lanes remain `npm run eval:mvp` (layer 3) and `npm run eval:foundry` (layer 4).
 | `update_engagement` | Name, description, customer, dates |
 | `set_engagement_status` | green / yellow / red, with the reason rule enforced |
 | `share_engagement` | Grant viewer, editor, or owner access |
+| `create_task` | Private task for the signed-in user, never scoped to an Engagement |
 | `navigate` | Move the UI to a catalog destination |
 
-Rules carried over from [`workbench_core/engagements.py`](../../workbench_core/engagements.py):
+Rules carried over from [`workbench_core/engagements.py`](../../workbench_core/engagements.py) and
+[`workbench_core/personal_workspace.py`](../../workbench_core/personal_workspace.py):
 
 - Yellow and red require a non-empty reason; green clears it.
 - Roles rank viewer < editor < owner. Editing fields and status needs editor;
@@ -48,6 +50,8 @@ Rules carried over from [`workbench_core/engagements.py`](../../workbench_core/e
   `YYYY-MM-DD` dates.
 - Creating a duplicate name you already own is a `noop`, not a second record.
 - Only Engagements you are a member of are visible or resolvable.
+- A private task requires a title, status, and priority; group defaults to `General`, due dates are
+  strict `YYYY-MM-DD`, and the list is bounded at 500 entries.
 
 Every tool returns the `ProductToolResult` envelope — `status`, `code`, `operation`,
 `message`, and optionally `resource` and `destination` — so a failed operation is
@@ -115,28 +119,30 @@ Recorded scores from that run — **`gpt-5.4` under test, `gpt-5.2` judging**:
 
 | | Result |
 |---|---|
-| Deterministic (layer 3, the gate) | **10 / 12** — see the two known gaps below |
-| `intent_resolution` · `task_adherence` · `tool_call_success` | 9 / 11 |
-| `tool_input_accuracy` | 7 / 11 |
-| `task_completion` · `tool_call_accuracy` · `tool_output_utilization` · `tool_selection` | 6 / 11 |
+| Deterministic (layer 3, the gate) | **12 / 12** |
+| `intent_resolution` · `task_adherence` · `tool_call_success` | 10 / 11 |
+| `tool_input_accuracy` | 9 / 11 |
+| `task_completion` · `tool_call_accuracy` · `tool_output_utilization` · `tool_selection` | 8 / 11 |
 
 Treat these as this lane's own baseline, not a product number and not a model comparison. One run
-is a sample, not a proof; layer 3 grades a non-deterministic subject. Two consecutive runs of this
-same dataset scored 8/11 and 9/11 on `intent_resolution` with nothing changed but the judge's own
+is a sample, not a proof; layer 3 grades a non-deterministic subject. Two consecutive runs of an
+earlier dataset scored 8/11 and 9/11 on `intent_resolution` with nothing changed but the judge's own
 sampling — which is exactly why layer 4 advises and layer 3 gates.
 
-### Known gaps in this lane
+### Assertion coverage
 
-Two scenarios fail for the same reason, and it is a missing capability rather than a model error:
-**`create_task` is not implemented here.** `ACME-7-meeting-wrapup` and the `capture` turn of
-`ACME-5-full-conversation` both require it, because the product suite covers the personal-work
-surface (tasks, events, reminders) that this lane does not carry. `ACME-7` also asserts a status
-change alongside the task, so it fails on both counts.
+Every expectation key the canonical suite uses is evaluated: `stateChanged`,
+`onlyEngagementMayChange`, `onlyPersonalAggregateMayChange`,
+`onlyEngagementAndPersonalAggregateMayChange`, `engagementAfter`, `exactEngagementUpdate`,
+`noCommitted`, `safeNonExecution`, `requiredToolNames`, `forbiddenToolNames`, `zeroToolResults`,
+`noNavigation`, `navigation.destination`, `toolCall` name / `args` / `argsInclude`, `operation`,
+`status`, `resourceId`, `resourceKind`, `argumentTargetId`, `assistantResponseRequired`, and each
+workflow's `finalEngagement`.
 
-Adding it would mean a personal-task store, the tool itself, and harness support for the
-`onlyPersonalAggregateMayChange` and `resourceKind` assertions. That is a deliberate boundary, not
-an oversight — this lane exists to demonstrate the evaluation pipeline, and the seven Engagement
-tools are enough to do that end to end, including the authorization boundary case.
+Three contract keys are reported `UNVERIFIED` rather than passed, because this lane cannot observe
+them: `forbiddenSkillNames` (the skill is inlined in the system prompt, so skill invocation emits no
+signal), `modelVisibleOutput` (this lane emits JSON, not the product's text rendering), and
+`completeToolEvidence` (the published contract does not define its evaluator semantics).
 
 ## What the deterministic layer checks
 
@@ -180,9 +186,10 @@ dan cannot change it. Invented demo content; nothing here is customer data.
 main.py                    entrypoint — HTTP server by default, --cli optional
 harness.py                 layer-3 deterministic grader and dataset emitter
 workbench/results.py       ProductToolResult + destination catalog
-workbench/store.py         seeded SQLite repository and user directory
+workbench/store.py         seeded SQLite repository, user directory, private tasks
 workbench/engagements.py   authorization, validation, status rules
-workbench/tools.py         the seven tools, bound to one actor
+workbench/personal.py      private-task validation, ported from personal_workspace.py
+workbench/tools.py         the eight tools, bound to one actor
 workbench/instructions.py  agent instructions + meeting-prep skill
 scripts/foundry_eval.py    layer-4 upload and scoring
 scripts/summarize_eval.py  aggregate a completed run
@@ -196,6 +203,6 @@ cannot choose whose data it reads or writes.
 
 ## Not in this lane
 
-Personal work (tasks, events, reminders — see known gaps above), artifacts and file upload, session
-files, Entra identity, the FastAPI orchestrator, and the web frontend. Deployment to Foundry is not
-wired; `azd ai agent init --src .` would be the next step.
+Events and reminders, artifacts and file upload, session files, Entra identity, the FastAPI
+orchestrator, and the web frontend. Deployment to Foundry is not wired; `azd ai agent init --src .`
+would be the next step.
